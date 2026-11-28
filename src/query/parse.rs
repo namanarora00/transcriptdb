@@ -535,14 +535,16 @@ impl P {
             let r = self.add()?;
             return Ok(Expr::Cmp(op, Box::new(l), Box::new(r)));
         }
-        // [not|!] in (...)
-        let neg_in = (self.is_kw("not") && matches!(self.peek2(), Tok::Ident(s) if s.eq_ignore_ascii_case("in")))
-            || (*self.peek() == Tok::Ident("!in".into()));
+        // in (...), not in (...), !in (...)
+        let bang_in = matches!(self.peek(), Tok::Ident(s) if s.eq_ignore_ascii_case("!in"));
+        let neg_in = bang_in || (self.is_kw("not") && matches!(self.peek2(), Tok::Ident(s) if s.eq_ignore_ascii_case("in")));
         if neg_in || self.is_kw("in") {
             if neg_in {
                 self.bump();
             }
-            self.expect_kw("in")?;
+            if !bang_in {
+                self.expect_kw("in")?;
+            }
             self.expect(Tok::LParen, "'('")?;
             let mut list = Vec::new();
             loop {
@@ -558,6 +560,11 @@ impl P {
         let word = match self.peek() {
             Tok::Ident(s) => s.to_ascii_lowercase(),
             _ => return Ok(l),
+        };
+        // `!has`, `!contains`, ...: the test negated
+        let (word, neg) = match word.strip_prefix('!') {
+            Some(w) => (w.to_string(), true),
+            None => (word, false),
         };
         let (base, cs) = match word.strip_suffix("_cs") {
             Some(b) => (b.to_string(), true),
@@ -580,7 +587,7 @@ impl P {
         {
             return self.err(format!("bad regular expression: {}", e.to_string().lines().last().unwrap_or("").trim().trim_start_matches("error: ")));
         }
-        Ok(Expr::Str { op, e: Box::new(l), pat: Box::new(pat), neg: false, cs })
+        Ok(Expr::Str { op, e: Box::new(l), pat: Box::new(pat), neg, cs })
     }
 
     fn add(&mut self) -> Result<Expr, QError> {

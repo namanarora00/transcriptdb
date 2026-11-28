@@ -120,7 +120,7 @@ pub fn run_from(sp: &Spec, ss: &SessionSteps, masks: &[u64], start: usize, out: 
     while i < n {
         let r = rows[i];
         let mut j = i + 1;
-        while j < n && rows[j].prev == r.prev && rows[j].call_node == r.call_node && rows[j].result_node == r.result_node {
+        while j < n && crate::steps::same_turn(&rows[i..j], &rows[j]) {
             j += 1;
         }
         let g = depth.len() as u32;

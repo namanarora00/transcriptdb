@@ -83,6 +83,14 @@ pub fn lex(src: &str) -> Result<Vec<Token>, QError> {
             b'=' if two(b'=') => (Tok::Eq, 2),
             b'=' => (Tok::Assign, 1),
             b'!' if two(b'=') => (Tok::Ne, 2),
+            // a negated operator, as in Kusto: `!in`, `!has`, `!contains`, ...
+            b'!' if b.get(i + 1).is_some_and(|d| d.is_ascii_alphabetic()) => {
+                let mut j = i + 1;
+                while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_') {
+                    j += 1;
+                }
+                (Tok::Ident(String::from_utf8_lossy(&b[i..j]).into_owned()), j - i)
+            }
             b'<' if two(b'=') => (Tok::Le, 2),
             b'<' if two(b'>') => (Tok::Ne, 2),
             b'<' => (Tok::Lt, 1),
