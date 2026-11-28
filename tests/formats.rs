@@ -243,3 +243,78 @@ fn responses_are_not_messages() {
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Two parallel calls whose results come back in separate messages (OpenAI Chat's shape) are
+/// one turn, both on the path of every later step, as they are when the results share one
+/// message (Anthropic's shape).
+#[test]
+fn parallel_results_in_separate_messages() {
+    let dir = tmpdir("split");
+    let mut db = Db::open(&dir, opts()).unwrap();
+    let tc = |id: &str, name: &str| format!(r#"{{"id":"{id}","type":"function","function":{{"name":"{name}","arguments":"{{}}"}}}}"#);
+    // OpenAI Chat: Read and Edit in parallel, a result message each, then Bash
+    let chat = [
+        r#"{"role":"user","content":"go"}"#.to_string(),
+        format!(r#"{{"role":"assistant","content":null,"tool_calls":[{},{}]}}"#, tc("c1", "Read"), tc("c2", "Edit")),
+        r#"{"role":"tool","tool_call_id":"c1","content":"r1"}"#.to_string(),
+        r#"{"role":"tool","tool_call_id":"c2","content":"r2"}"#.to_string(),
+        format!(r#"{{"role":"assistant","content":null,"tool_calls":[{}]}}"#, tc("c3", "Bash")),
+        r#"{"role":"tool","tool_call_id":"c3","content":"r3"}"#.to_string(),
+    ];
+    // the same turns with both results in one message
+    let ant = [
+        r#"{"role":"user","content":"go"}"#.to_string(),
+        r#"{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Read","input":{}},{"type":"tool_use","id":"t2","name":"Edit","input":{}}]}"#.to_string(),
+        r#"{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"r1"},{"type":"tool_result","tool_use_id":"t2","content":"r2"}]}"#.to_string(),
+        r#"{"role":"assistant","content":[{"type":"tool_use","id":"t3","name":"Bash","input":{}}]}"#.to_string(),
+        r#"{"role":"user","content":[{"type":"tool_result","tool_use_id":"t3","content":"r3"}]}"#.to_string(),
+    ];
+    // OpenAI Responses: the parallel calls are items of their own
+    let fc = |id: &str, name: &str| format!(r#"{{"type":"function_call","call_id":"{id}","name":"{name}","arguments":"{{}}"}}"#);
+    let out = |id: &str| format!(r#"{{"type":"function_call_output","call_id":"{id}","output":"r"}}"#);
+    let resp = [r#"{"role":"user","content":"go"}"#.to_string(), fc("f1", "Read"), fc("f2", "Edit"), out("f1"), out("f2"), fc("f3", "Bash"), out("f3")];
+    for (session, msgs) in [("chat", &chat[..]), ("ant", &ant[..])] {
+        let body = format!(r#"{{"model":"m","messages":[{}]}}"#, msgs.join(","));
+        db.put(&Put { session, agent: "", id: session, time: "1700000000", meta: b"", body: body.as_bytes(), response: b"" }).unwrap();
+    }
+    let body = format!(r#"{{"model":"m","input":[{}]}}"#, resp.join(","));
+    db.put(&Put { session: "resp", agent: "", id: "resp", time: "1700000000", meta: b"", body: body.as_bytes(), response: b"" }).unwrap();
+    // a rewind: the same Read answered twice, failed on one branch and fine on the other
+    // (where Bash follows); the failed answer is not on the second branch's path
+    let user = r#"{"role":"user","content":"go"}"#;
+    let call = r#"{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Read","input":{}}]}"#;
+    let res = |err: bool| format!(r#"{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"t1","content":"x","is_error":{err}}}]}}"#);
+    let bash = r#"{"role":"assistant","content":[{"type":"tool_use","id":"t9","name":"Bash","input":{}}]}"#;
+    let bash_res = r#"{"role":"user","content":[{"type":"tool_result","tool_use_id":"t9","content":"ok"}]}"#;
+    for (id, msgs) in [("fork-a", vec![user.to_string(), call.to_string(), res(true)]), ("fork-b", vec![user.to_string(), call.to_string(), res(false), bash.to_string(), bash_res.to_string()])] {
+        let body = format!(r#"{{"model":"m","messages":[{}]}}"#, msgs.join(","));
+        db.put(&Put { session: "fork", agent: "", id, time: "1700000000", meta: b"", body: body.as_bytes(), response: b"" }).unwrap();
+    }
+    db.commit().unwrap();
+    let sessions = |q: &str| -> Vec<String> {
+        let mut v: Vec<String> = cells(&db, &format!("{q} | summarize n = count() by session | sort by session asc")).into_iter().map(|r| r[0].clone()).collect();
+        v.sort();
+        v
+    };
+    for first in ["Read", "Edit"] {
+        // (only the rewound session's Read has a Bash after it)
+        let want = if first == "Read" { vec!["ant", "chat", "fork", "resp"] } else { vec!["ant", "chat", "resp"] };
+        assert_eq!(sessions(&format!(r#"match a: tool == "{first}" then b: tool == "Bash""#)), want, "{first} then Bash");
+        assert_eq!(sessions(&format!(r#"match a: tool == "{first}" next b: tool == "Bash""#)), want, "{first} next Bash");
+    }
+    assert!(sessions(r#"match a: tool == "Read" and failed then b: tool == "Bash""#).is_empty(), "the failed answer is on the other branch");
+    // negated operators, as in Kusto
+    let count = |q: &str| cells(&db, &format!("{q} | summarize n = count()"))[0][0].clone();
+    assert_eq!(count(r#"where tool !in ("Read", "Edit")"#), count(r#"where tool not in ("Read", "Edit")"#));
+    assert_eq!(count(r#"where tool !in ("Read", "Edit")"#), count(r#"where tool == "Bash""#));
+    assert_eq!(count(r#"messages | where text !has "go""#), count(r#"messages | where not (text has "go")"#));
+    assert_eq!(count(r#"where tool !startswith "re""#), count(r#"where not (tool startswith "re")"#));
+    assert_eq!(count(r#"where tool !contains_cs "ead""#), count(r#"where not (tool contains_cs "ead")"#));
+    // calls of one turn are not ordered, whichever shape their results came in
+    assert!(sessions(r#"match a: tool == "Read" then b: tool == "Edit""#).is_empty());
+    assert!(sessions(r#"match a: tool == "Edit" then b: tool == "Read""#).is_empty());
+    let sc = check::check_steps(&db, 1).unwrap();
+    assert!(sc.ok(), "{sc:?}");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}

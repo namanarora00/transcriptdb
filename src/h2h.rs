@@ -37,7 +37,7 @@ pub fn turn_tree(db: &Db, s: u32) -> (Vec<u32>, Vec<u32>, Vec<Vec<u32>>) {
     while i < rows.len() {
         let r = rows[i];
         let mut j = i + 1;
-        while j < rows.len() && rows[j].prev == r.prev && rows[j].call_node == r.call_node && rows[j].result_node == r.result_node {
+        while j < rows.len() && crate::steps::same_turn(&rows[i..j], &rows[j]) {
             j += 1;
         }
         let t = depth.len() as u32;

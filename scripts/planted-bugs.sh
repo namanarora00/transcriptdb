@@ -82,6 +82,8 @@ BUGS=(
   "dropped-request-still-found|src/db.rs|        if self.manifest.is_dropped(req_parts(r).0) {|        if false && self.manifest.is_dropped(req_parts(r).0) {|t:drop:dropped_sessions_are_gone_everywhere"
   "vacuum-keeps-unused-pieces|src/db.rs|                    if e.file == GONE \|\| !live_p[id as usize] {|                    if e.file == GONE {|t:drop:vacuum_leaves_no_trace_and_old_snapshots_still_read"
   "response-read-as-text|src/textindex.rs|        if responses.contains(&x.id) {|        if false && responses.contains(&x.id) {|t:formats:responses_are_not_messages"
+  "split-results-separate-turns|src/steps.rs|b.prev == a.prev && b.call_node < a.result_node &&|b.prev == a.prev && b.call_node == a.call_node && b.result_node == a.result_node &&|t:formats:parallel_results_in_separate_messages"
+  "call-answered-twice-one-turn|src/steps.rs|b.call_node < a.result_node && !run.iter().any(\|x\| x.call_node == b.call_node && x.call_block == b.call_block)|b.call_node < a.result_node && !run.is_empty()|t:formats:parallel_results_in_separate_messages"
   "word-suffix-as-inside|src/textindex.rs|if if fit == Fit::Suffix { at + run.len() == end } else { at + run.len() <= end } {|if at + run.len() <= end {|lib:round_trip_and_lookups"
 )
 
@@ -121,7 +123,7 @@ for b in "${BUGS[@]}"; do
     n=$(FROM="$from" perl -0777 -ne 'BEGIN { $f = $ENV{FROM} } $n = () = /\Q$f\E/g; print $n' "$file")
     echo "$name: $n"; [ "$n" = 1 ] || missed=$((missed + 1)); continue
   fi
-  rm -rf "$COPY" && mkdir -p "$COPY" && cp -R Cargo.toml Cargo.lock src tests "$COPY/"
+  rm -rf "$COPY" && mkdir -p "$COPY" && cp -R Cargo.toml Cargo.lock src tests examples "$COPY/"
   if ! FROM="$from" TO="$to" perl -0777 -i -pe 'BEGIN { $f = $ENV{FROM}; $t = $ENV{TO} } $n = s/\Q$f\E/$t/g; END { exit($n == 1 ? 0 : 3) }' "$COPY/$file"; then
     echo "$name: the text to replace is not in $file exactly once"; missed=$((missed + 1)); continue
   fi

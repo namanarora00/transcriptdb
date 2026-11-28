@@ -52,8 +52,8 @@ match a: tool == "Bash" and failed
 ```
 
 Supports `where`, `match ... then/next/within`, `summarize`, `extend`, `project`, `top`, `order
-by`; text tests `has`, `contains`, `matches regex`; and stored rule columns
-(`.create column name on <filter> = <expr>`).
+by`; `in` and text tests `has`, `contains`, `matches regex` (negated with `!`, e.g. `!in`,
+`!has`); and stored rule columns (`.create column name on <filter> = <expr>`).
 
 ## Benchmarks
 

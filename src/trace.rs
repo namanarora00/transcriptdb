@@ -177,7 +177,7 @@ pub fn session_page(db: &Db, s: u32) -> String {
         let after = if r.prev == NONE { "start".to_string() } else { dur(r.time_ms - ss.rows[r.prev as usize].time_ms) };
         let fork = if r.prev != NONE && r.prev + 1 != i32_ && (i == 0 || ss.rows[i - 1].prev != r.prev) {
             format!(" <span class=\"fork\">↳ after #{}</span>", r.prev)
-        } else if i > 0 && ss.rows[i - 1].prev == r.prev && ss.rows[i - 1].call_node == r.call_node {
+        } else if i > 0 && crate::steps::same_turn(&ss.rows[i - 1..i], r) {
             " <span class=\"fork\">∥ same turn</span>".to_string()
         } else {
             String::new()

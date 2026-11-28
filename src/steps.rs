@@ -536,6 +536,18 @@ pub struct Turns {
     pub tout: Vec<u32>,
 }
 
+/// Whether step `b`, coming right after steps `run` (the turn so far, `run[0]` its first),
+/// belongs to the same turn: the calls one model message made, answered on one path. Their
+/// steps share `prev`; every call was made before the first result came back (along a path
+/// node ids only grow, so its node comes before the first result's); and no call is answered
+/// twice (two answers to one call are two branches). The results may come in one message
+/// (Anthropic, Gemini), one message each (OpenAI Chat's `tool` messages), and the calls may be
+/// items of their own (OpenAI Responses).
+pub fn same_turn(run: &[StepRow], b: &StepRow) -> bool {
+    let a = &run[0];
+    b.prev == a.prev && b.call_node < a.result_node && !run.iter().any(|x| x.call_node == b.call_node && x.call_block == b.call_block)
+}
+
 impl Turns {
     pub fn new(rows: &[StepRow]) -> Turns {
         let n = rows.len();
@@ -544,7 +556,7 @@ impl Turns {
         while i < n {
             let r = rows[i];
             let mut j = i + 1;
-            while j < n && rows[j].prev == r.prev && rows[j].call_node == r.call_node && rows[j].result_node == r.result_node {
+            while j < n && same_turn(&rows[i..j], &rows[j]) {
                 j += 1;
             }
             let g = t.depth.len() as u32;
