@@ -9,6 +9,7 @@
 //!   tdb crash-test    --store DIR [--kills 1000] [--seed S] [--sync full|fsync|os] [--rules x]
 //!   tdb power-test    [--runs 10] [--variants 3] [--threads 4] [--seed S] [--store SCRATCH]
 //!                     [--mode both|db|server] [--replay RUN,CUT,DISK --out DIR]
+//!   tdb kill-test     --root DIR [--kills 1000] [--seed S] [--sync fsync] [--clients 3]
 //!   tdb fault-test    [--runs 5] [--seed S] [--store SCRATCH] [--stride 1] [--sessions 6] [--per 24]
 //!   tdb growth        --store DIR [--rounds 5] [--base 300] [--wake 0.1] [--cache-mb 256] [--flush-mb 64] [--seg-mb 256] [--max-parts 4]
 //!   tdb ceiling       --store DIR [--out DIR]
@@ -95,6 +96,10 @@ impl Args {
         }
     }
     fn opts(&self) -> Options {
+        // tests: small files so flushes and merges come often (background modes by the value)
+        if let Some(k) = self.get("small-files") {
+            return Options { sync: self.sync(), ..transcriptdb::powerloss::workload_opts(k.parse().unwrap_or(0)) };
+        }
         Options {
             sync: self.sync(),
             flush_bytes: (self.num("flush-mb", 64) as usize) << 20,
@@ -1843,6 +1848,389 @@ fn crash_test(a: &Args) {
     }
 }
 
+// ---------------------------------------------------------------------- kill test (server)
+
+/// Projects and requests per session in the server kill test.
+const KP: usize = 3;
+const KPER: usize = 16;
+
+/// What the clients were told, kept across kills.
+#[derive(Default)]
+struct Ledger {
+    /// Acknowledged: id -> (project, project era when put, session number).
+    acked: HashMap<String, (usize, u64, u64)>,
+    order: Vec<String>,
+    checked: usize,
+    /// Sent, with no answer before the kill.
+    maybe: Vec<(String, usize, u64, u64)>,
+    /// Each project's era: one more for every delete answered.
+    era: [u64; KP],
+    /// Sessions whose drop was answered.
+    dropped: HashSet<u64>,
+    unsure_drops: Vec<u64>,
+    unsure_deletes: Vec<(usize, u64)>,
+    /// The body each request must come back as.
+    want: HashMap<String, [u8; 32]>,
+}
+
+#[derive(Default)]
+struct KillReport {
+    lost: u64,
+    wrong: u64,
+    resurrected: u64,
+    server_errors: u64,
+    checked: u64,
+    failures: Vec<String>,
+}
+
+impl KillReport {
+    fn fail(&mut self, kind: &str, msg: String) {
+        match kind {
+            "lost" => self.lost += 1,
+            "wrong" => self.wrong += 1,
+            "resurrected" => self.resurrected += 1,
+            _ => self.server_errors += 1,
+        }
+        if self.failures.len() < 40 {
+            eprintln!("{kind}: {msg}");
+            self.failures.push(format!("{kind}: {msg}"));
+        }
+    }
+    fn bad(&self) -> u64 {
+        self.lost + self.wrong + self.resurrected + self.server_errors
+    }
+}
+
+struct KSess {
+    no: u64,
+    reqs: Vec<synth::SynthRequest>,
+    next: usize,
+}
+
+struct KClient {
+    step: u64,
+    next_no: u64,
+    r: Rng,
+    live: Vec<KSess>,
+}
+
+fn kill_body(q: &synth::SynthRequest) -> [u8; 32] {
+    let b = split::blank_dropped(&q.body, &Keep::default()).unwrap_or_else(|_| q.body.clone());
+    sha256(b.trim_ascii())
+}
+
+/// One client until its connection fails (the kill).
+fn kill_client(cl: &mut KClient, seed: u64, addr: std::net::SocketAddr, led: &Mutex<Ledger>, locks: &[std::sync::RwLock<()>], rep: &Mutex<KillReport>) {
+    use transcriptdb::powerloss::{response_of, Http};
+    let Ok(mut h) = Http::new(addr) else { return };
+    loop {
+        while cl.live.len() < 3 {
+            let no = cl.next_no;
+            cl.next_no += cl.step;
+            let reqs = synth::session(seed, no, KPER);
+            led.lock().unwrap().want.extend(reqs.iter().map(|q| (q.id.clone(), kill_body(q))));
+            cl.live.push(KSess { no, reqs, next: 0 });
+        }
+        let x = cl.r.below(10_000);
+        if x < 4 {
+            // delete a project: no put to it is at work meanwhile, so answers come in order
+            let p = cl.r.below(KP as u64) as usize;
+            let _w = locks[p].write().unwrap();
+            let era = led.lock().unwrap().era[p];
+            match h.call("DELETE", &format!("/v1/p/p{p}"), b"") {
+                Ok((200, _)) => led.lock().unwrap().era[p] += 1,
+                Ok((404, _)) => {}
+                Ok((st, b)) => rep.lock().unwrap().fail("server", format!("deleting p{p}: {st} {}", String::from_utf8_lossy(&b))),
+                Err(_) => {
+                    led.lock().unwrap().unsure_deletes.push((p, era));
+                    return;
+                }
+            }
+        } else if x < 80 {
+            // drop a session of this client's with something put; it takes no more
+            let Some(i) = (0..cl.live.len()).find(|&i| cl.live[i].next > 0) else { continue };
+            let s = cl.live.remove(i);
+            let p = (s.no % KP as u64) as usize;
+            let _r = locks[p].read().unwrap();
+            let q = &s.reqs[0];
+            let body = format!(r#"{{"sessions":[{{"session":{},"agent":{}}}]}}"#, transcriptdb::server::q(&q.session), transcriptdb::server::q(&q.agent));
+            match h.call("POST", &format!("/v1/p/p{p}/drop"), body.as_bytes()) {
+                // (404: no such project; its requests are gone either way)
+                Ok((200 | 404, _)) => {
+                    led.lock().unwrap().dropped.insert(s.no);
+                }
+                Ok((st, b)) => rep.lock().unwrap().fail("server", format!("dropping session {}: {st} {}", s.no, String::from_utf8_lossy(&b))),
+                Err(_) => {
+                    led.lock().unwrap().unsure_drops.push(s.no);
+                    return;
+                }
+            }
+        } else if x < 140 {
+            let p = cl.r.below(KP as u64) as usize;
+            let _r = locks[p].read().unwrap();
+            match h.call("POST", &format!("/v1/p/p{p}/vacuum"), b"") {
+                Ok((200 | 404, _)) => {}
+                Ok((st, b)) => rep.lock().unwrap().fail("server", format!("vacuuming p{p}: {st} {}", String::from_utf8_lossy(&b))),
+                Err(_) => return,
+            }
+        } else {
+            let i = cl.r.below(cl.live.len() as u64) as usize;
+            let n = (1 + cl.r.below(4) as usize).min(cl.live[i].reqs.len() - cl.live[i].next);
+            let s = &mut cl.live[i];
+            let p = (s.no % KP as u64) as usize;
+            let batch: Vec<synth::SynthRequest> = s.reqs[s.next..s.next + n].to_vec();
+            let parts: Vec<String> = batch
+                .iter()
+                .map(|q| {
+                    let sq = transcriptdb::server::q;
+                    format!(r#"{{"id":{},"session":{},"agent":{},"time":{},"body":{},"response":{}}}"#, sq(&q.id), sq(&q.session), sq(&q.agent), sq(&q.time), String::from_utf8_lossy(&q.body), String::from_utf8_lossy(&response_of(&q.id)))
+                })
+                .collect();
+            let _r = locks[p].read().unwrap();
+            let era = led.lock().unwrap().era[p];
+            let res = h.call("POST", &format!("/v1/p/p{p}/put"), format!("[{}]", parts.join(",")).as_bytes());
+            s.next += n;
+            let (no, done) = (s.no, s.next == s.reqs.len());
+            if done {
+                cl.live.remove(i);
+            }
+            match res {
+                Ok((200, b)) if b.windows(9).filter(|w| w == br#"{"stored""#).count() == n => {
+                    let mut l = led.lock().unwrap();
+                    for q in &batch {
+                        l.acked.insert(q.id.clone(), (p, era, no));
+                        l.order.push(q.id.clone());
+                    }
+                }
+                Ok((st, b)) => rep.lock().unwrap().fail("server", format!("putting into p{p}: {st} {}", String::from_utf8_lossy(&b))),
+                Err(_) => {
+                    led.lock().unwrap().maybe.extend(batch.iter().map(|q| (q.id.clone(), p, era, no)));
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// The server as a child; its address once it says where it listens (None if it died).
+fn kill_spawn(exe: &Path, root: &Path, sync: &str, k: u64) -> (std::process::Child, mpsc::Receiver<String>) {
+    let mut child = Command::new(exe)
+        .args(["server", "--root", root.to_str().unwrap(), "--bind", "127.0.0.1:0", "--sync", sync, "--small-files", &k.to_string(), "--cache-mb", "16"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn the server");
+    let err = child.stderr.take().unwrap();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(err).lines() {
+            let Ok(line) = line else { break };
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    (child, rx)
+}
+
+fn kill_addr(rx: &mpsc::Receiver<String>) -> Result<std::net::SocketAddr, String> {
+    let mut seen = Vec::new();
+    while let Ok(l) = rx.recv_timeout(Duration::from_secs(60)) {
+        if let Some(a) = l.strip_prefix("tdb server listening on http://") {
+            return a.parse().map_err(|_| format!("address {a:?}"));
+        }
+        seen.push(l);
+    }
+    Err(format!("the server did not start: {}", seen.join(" | ")))
+}
+
+/// After a restart: settle what the kill left in doubt, then check what was acknowledged.
+fn kill_verify(addr: std::net::SocketAddr, led: &Mutex<Ledger>, r: &mut Rng, rep: &mut KillReport, all: bool) {
+    use transcriptdb::powerloss::Http;
+    let mut h = match Http::new(addr) {
+        Ok(h) => h,
+        Err(e) => return rep.fail("server", format!("connecting after the restart: {e}")),
+    };
+    let get = |h: &mut Http, p: usize, id: &str, rep: &mut KillReport| -> Option<Option<Vec<u8>>> {
+        match h.call("GET", &format!("/v1/p/p{p}/requests/{id}?part=body"), b"") {
+            Ok((200, b)) => Some(Some(b)),
+            Ok((404, _)) => Some(None),
+            Ok((st, b)) => {
+                rep.fail("server", format!("reading {id} from p{p} after the restart: {st} {}", String::from_utf8_lossy(&b)));
+                None
+            }
+            Err(e) => {
+                rep.fail("server", format!("reading {id} after the restart: {e}"));
+                None
+            }
+        }
+    };
+    let mut l = led.lock().unwrap();
+    // a delete with no answer: did it happen? one request put before it says
+    for (p, era) in std::mem::take(&mut l.unsure_deletes) {
+        let probe = l.acked.iter().find(|(_, v)| v.0 == p && v.1 == era && !l.dropped.contains(&v.2)).map(|(id, _)| id.clone());
+        if let Some(id) = probe
+            && let Some(None) = get(&mut h, p, &id, rep)
+        {
+            l.era[p] = l.era[p].max(era + 1);
+        }
+    }
+    for no in std::mem::take(&mut l.unsure_drops) {
+        let probe = l.acked.iter().find(|(_, v)| v.2 == no && v.1 == l.era[v.0]).map(|(id, v)| (id.clone(), v.0));
+        if let Some((id, p)) = probe
+            && let Some(None) = get(&mut h, p, &id, rep)
+        {
+            l.dropped.insert(no);
+        }
+    }
+    // a put with no answer: there with the right bytes, or not there
+    for (id, p, era, no) in std::mem::take(&mut l.maybe) {
+        let gone = era < l.era[p] || l.dropped.contains(&no);
+        match get(&mut h, p, &id, rep) {
+            Some(Some(_)) if gone => rep.fail("resurrected", format!("{id} (put with no answer) in p{p} after its delete")),
+            Some(Some(b)) if sha256(&b) != l.want[&id] => rep.fail("wrong", format!("bytes of {id} (put with no answer)")),
+            Some(Some(_)) => {
+                // there after a restart: it counts as saved from now on
+                l.acked.insert(id.clone(), (p, era, no));
+                l.order.push(id);
+            }
+            _ => {}
+        }
+    }
+    let mut ids: Vec<String> = if all { l.order.clone() } else { l.order[l.checked..].to_vec() };
+    if !all {
+        for _ in 0..40.min(l.order.len()) {
+            ids.push(l.order[r.below(l.order.len() as u64) as usize].clone());
+        }
+    }
+    l.checked = l.order.len();
+    for id in ids {
+        let (p, era, no) = l.acked[&id];
+        let gone = era < l.era[p] || l.dropped.contains(&no);
+        rep.checked += 1;
+        match get(&mut h, p, &id, rep) {
+            Some(Some(_)) if gone => rep.fail("resurrected", format!("{id} in p{p}, deleted")),
+            Some(Some(b)) if sha256(&b) != l.want[&id] => rep.fail("wrong", format!("bytes of {id} in p{p}")),
+            Some(None) if !gone => rep.fail("lost", format!("acknowledged {id} in p{p}")),
+            _ => {}
+        }
+    }
+}
+
+/// Every stored request of every project, opened directly: acknowledged, right bytes, not
+/// deleted.
+fn kill_full_check(root: &Path, led: &Mutex<Ledger>, rep: &mut KillReport) -> u64 {
+    let l = led.lock().unwrap();
+    let mut stored = 0;
+    for p in 0..KP {
+        let dir = root.join(format!("p{p}"));
+        if !dir.join("MANIFEST").exists() {
+            continue;
+        }
+        let db = match Db::open(&dir, Options { sync: SyncMode::Os, ..Options::default() }) {
+            Ok(db) => db,
+            Err(e) => {
+                rep.fail("server", format!("opening p{p} directly: {e}"));
+                continue;
+            }
+        };
+        for ri in db.all_requests().expect("list requests") {
+            stored += 1;
+            let id = db.request(ri).expect("read request").id.to_string();
+            match l.acked.get(&id) {
+                None => rep.fail("wrong", format!("{id} in p{p} was never acknowledged nor seen after a restart")),
+                Some(&(q, era, no)) if q != p || era < l.era[p] || l.dropped.contains(&no) => rep.fail("resurrected", format!("{id} in p{p}, deleted or put elsewhere")),
+                Some(_) if db.rebuild(ri).map(|b| sha256(&b) != l.want[&id]).unwrap_or(true) => rep.fail("wrong", format!("bytes of {id} in p{p}")),
+                _ => {}
+            }
+        }
+    }
+    stored
+}
+
+/// `tdb kill-test`: the real server as a child process under clients putting, dropping
+/// sessions, vacuuming and deleting projects, killed with SIGKILL `--kills` times (some
+/// while it starts). After each restart every new acknowledgement and a sample of old ones
+/// are read back through the API; requests and deletes the kill left unanswered are
+/// settled (there or not, all or nothing); every 100 kills and at the end every stored
+/// request is checked with the projects opened directly.
+fn kill_test(a: &Args) {
+    let root = PathBuf::from(a.get("root").expect("--root DIR"));
+    let kills = a.num("kills", 1000);
+    let seed = a.num("seed", 1);
+    let sync = a.get("sync").unwrap_or("fsync").to_string();
+    let nclients = a.num("clients", 3);
+    let _ = std::fs::remove_dir_all(&root);
+    let exe = std::env::current_exe().unwrap();
+    let led = Mutex::new(Ledger::default());
+    let locks: Vec<std::sync::RwLock<()>> = (0..KP).map(|_| std::sync::RwLock::new(())).collect();
+    let mut clients: Vec<KClient> = (0..nclients).map(|c| KClient { step: nclients, next_no: c, r: Rng::new(seed.wrapping_mul(31) ^ c), live: Vec::new() }).collect();
+    let mut r = Rng::new(seed ^ 0x6b69_6c6c);
+    let mut rep = KillReport::default();
+    let (mut early, mut full_checks, mut stored) = (0u64, 0u64, 0u64);
+    let t0 = Instant::now();
+    for k in 0..kills {
+        let (mut child, lines) = kill_spawn(&exe, &root, &sync, k);
+        if r.chance(0.1) {
+            // a kill while the server starts
+            std::thread::sleep(Duration::from_millis(r.below(30)));
+            early += 1;
+        } else {
+            let addr = match kill_addr(&lines) {
+                Ok(a) => a,
+                Err(e) => {
+                    rep.fail("server", format!("restart {k}: {e}"));
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+            };
+            kill_verify(addr, &led, &mut r, &mut rep, false);
+            if (k + 1) % 100 == 0 || k + 1 == kills {
+                // the whole check: through the API, then every stored request directly
+                kill_verify(addr, &led, &mut r, &mut rep, true);
+                let _ = child.kill();
+                let _ = child.wait();
+                stored = kill_full_check(&root, &led, &mut rep);
+                full_checks += 1;
+                println!("  {} kills, {} acknowledged, {} stored, lost {}, wrong {}, deleted back {}, server errors {}, {:.0}s", k + 1, led.lock().unwrap().order.len(), stored, rep.lost, rep.wrong, rep.resurrected, rep.server_errors, t0.elapsed().as_secs_f64());
+                continue;
+            }
+            let load = Duration::from_millis(30 + r.below(700));
+            std::thread::scope(|sc| {
+                for cl in clients.iter_mut() {
+                    let (led, locks, rep) = (&led, &locks[..], Mutex::new(KillReport::default()));
+                    sc.spawn(move || {
+                        kill_client(cl, seed, addr, led, locks, &rep);
+                        rep.into_inner().unwrap()
+                    });
+                }
+                std::thread::sleep(load);
+                let _ = child.kill();
+            });
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        if rep.bad() > 0 && rep.failures.len() >= 40 {
+            break;
+        }
+    }
+    println!(
+        "kill test: {kills} kills of the server ({early} while it started, {full_checks} full checks); {} acknowledged, {} stored at the last full check, {} reads checked; lost {}, wrong bytes {}, deleted back {}, server errors {}; {:.0}s",
+        led.lock().unwrap().order.len(),
+        stored,
+        rep.checked,
+        rep.lost,
+        rep.wrong,
+        rep.resurrected,
+        rep.server_errors,
+        t0.elapsed().as_secs_f64()
+    );
+    if rep.bad() > 0 {
+        std::process::exit(1);
+    }
+}
+
 fn main() {
     let a = Args::parse();
     match a.cmd.as_str() {
@@ -1871,6 +2259,7 @@ fn main() {
         "crash-test" => crash_test(&a),
         "power-test" => power_test(&a),
         "fault-test" => fault_test(&a),
+        "kill-test" => kill_test(&a),
         "growth" => growth(&a),
         "probe" => probe(&a),
         "ceiling" => ceiling(&a),

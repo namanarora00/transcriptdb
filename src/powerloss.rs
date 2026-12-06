@@ -429,7 +429,8 @@ struct Plan {
     rules: Vec<(usize, String)>,
 }
 
-pub(crate) fn workload_opts(run: u64) -> Options {
+/// Small files and background modes by `run`: flushes, merges and cold runs come often.
+pub fn workload_opts(run: u64) -> Options {
     // as the kill test's child: small flushes, merges into small segments, sessions going
     // cold after one idle flush, tiny caches; flushes and merges on their own threads or
     // on the spot by run
@@ -452,7 +453,7 @@ pub(crate) fn workload_opts(run: u64) -> Options {
     }
 }
 
-pub(crate) fn response_of(id: &str) -> Vec<u8> {
+pub fn response_of(id: &str) -> Vec<u8> {
     format!(r#"{{"id":"resp_{id}","content":[{{"type":"text","text":"reply to {id}"}}]}}"#).into_bytes()
 }
 
@@ -724,20 +725,20 @@ const PROJECTS: usize = 3;
 /// Client threads in the server workload, each with sessions of its own.
 const CLIENTS: u64 = 3;
 
-/// One keep-alive HTTP connection.
-struct Http {
+/// One keep-alive HTTP connection (for tests driving the server).
+pub struct Http {
     w: std::net::TcpStream,
     r: std::io::BufReader<std::net::TcpStream>,
 }
 
 impl Http {
-    fn new(addr: std::net::SocketAddr) -> std::io::Result<Http> {
+    pub fn new(addr: std::net::SocketAddr) -> std::io::Result<Http> {
         let s = std::net::TcpStream::connect(addr)?;
         s.set_read_timeout(Some(Duration::from_secs(60)))?;
         Ok(Http { r: std::io::BufReader::new(s.try_clone()?), w: s })
     }
 
-    fn call(&mut self, method: &str, path: &str, body: &[u8]) -> Result<(u16, Vec<u8>), String> {
+    pub fn call(&mut self, method: &str, path: &str, body: &[u8]) -> Result<(u16, Vec<u8>), String> {
         use std::io::{BufRead, Read, Write};
         let e = |e: std::io::Error| format!("{method} {path}: {e}");
         let head = format!("{method} {path} HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n", body.len());
