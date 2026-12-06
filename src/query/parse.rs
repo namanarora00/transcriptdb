@@ -168,9 +168,16 @@ const RESERVED: &[&str] = &[
     "matches_cs", "then", "next", "within", "where", "by", "between", "asc", "desc", "steps", "turns", "messages", "regex",
 ];
 
+/// How deep an expression may nest: brackets, calls, `not`, `-`, and each `+ - * /` in a
+/// chain. Parsing, planning and running an expression all recurse on its depth, so a query
+/// of a hundred thousand `(` would otherwise run the thread out of stack and take the
+/// whole server down.
+pub const MAX_NEST: u32 = 200;
+
 struct P {
     t: Vec<Token>,
     i: usize,
+    depth: u32,
 }
 
 impl P {
@@ -192,6 +199,14 @@ impl P {
     }
     fn err<T>(&self, m: impl Into<String>) -> Result<T, QError> {
         Err(QError::at(self.at(), m))
+    }
+    /// One level deeper; undone with `self.depth -= 1` (not on an error, which ends the parse).
+    fn deeper(&mut self) -> Result<(), QError> {
+        self.depth += 1;
+        if self.depth > MAX_NEST {
+            return self.err(format!("the expression nests deeper than {MAX_NEST} levels"));
+        }
+        Ok(())
     }
     fn is_kw(&self, k: &str) -> bool {
         matches!(self.peek(), Tok::Ident(s) if s.eq_ignore_ascii_case(k))
@@ -514,7 +529,10 @@ impl P {
     fn not(&mut self) -> Result<Expr, QError> {
         if self.is_kw("not") && !matches!(self.peek2(), Tok::Ident(s) if s.eq_ignore_ascii_case("in")) {
             self.bump();
-            return Ok(Expr::Not(Box::new(self.not()?)));
+            self.deeper()?;
+            let e = self.not()?;
+            self.depth -= 1;
+            return Ok(Expr::Not(Box::new(e)));
         }
         self.cmp()
     }
@@ -591,37 +609,46 @@ impl P {
     }
 
     fn add(&mut self) -> Result<Expr, QError> {
-        let mut l = self.mul()?;
+        let (mut l, base) = (self.mul()?, self.depth);
         loop {
             let op = match self.peek() {
                 Tok::Plus => ArOp::Add,
                 Tok::Minus => ArOp::Sub,
-                _ => return Ok(l),
+                _ => break,
             };
             self.bump();
+            // each one puts the chain so far a level further down
+            self.deeper()?;
             let r = self.mul()?;
             l = Expr::Ar(op, Box::new(l), Box::new(r));
         }
+        self.depth = base;
+        Ok(l)
     }
 
     fn mul(&mut self) -> Result<Expr, QError> {
-        let mut l = self.unary()?;
+        let (mut l, base) = (self.unary()?, self.depth);
         loop {
             let op = match self.peek() {
                 Tok::Star => ArOp::Mul,
                 Tok::Slash => ArOp::Div,
-                _ => return Ok(l),
+                _ => break,
             };
             self.bump();
+            self.deeper()?;
             let r = self.unary()?;
             l = Expr::Ar(op, Box::new(l), Box::new(r));
         }
+        self.depth = base;
+        Ok(l)
     }
 
     fn unary(&mut self) -> Result<Expr, QError> {
         if *self.peek() == Tok::Minus {
             self.bump();
+            self.deeper()?;
             let e = self.unary()?;
+            self.depth -= 1;
             return Ok(match e {
                 Expr::Lit(Value::Int(n)) => Expr::Lit(Value::Int(-n)),
                 Expr::Lit(Value::Float(f)) => Expr::Lit(Value::Float(-f)),
@@ -652,7 +679,9 @@ impl P {
             }
             Tok::LParen => {
                 self.bump();
+                self.deeper()?;
                 let e = self.expr()?;
+                self.depth -= 1;
                 self.expect(Tok::RParen, "')'")?;
                 Ok(e)
             }
@@ -676,6 +705,7 @@ impl P {
                 if *self.peek2() == Tok::LParen && !RESERVED.contains(&low.as_str()) {
                     self.bump();
                     self.bump();
+                    self.deeper()?;
                     let mut args = Vec::new();
                     if *self.peek() != Tok::RParen {
                         loop {
@@ -686,6 +716,7 @@ impl P {
                             self.bump();
                         }
                     }
+                    self.depth -= 1;
                     self.expect(Tok::RParen, "')'")?;
                     return Ok(Expr::Call(low, args));
                 }
@@ -697,7 +728,7 @@ impl P {
 }
 
 pub fn parse(src: &str) -> Result<Query, QError> {
-    let mut p = P { t: lex(src)?, i: 0 };
+    let mut p = P { t: lex(src)?, i: 0, depth: 0 };
     p.query()
 }
 
@@ -709,7 +740,7 @@ pub fn parse_rule(src: &str) -> Result<(String, Option<Expr>, Expr), QError> {
     if let Some(rest) = body.strip_prefix(".create") {
         body = rest.trim_start().strip_prefix("column").ok_or_else(shape)?;
     }
-    let mut p = P { t: lex(body)?, i: 0 };
+    let mut p = P { t: lex(body)?, i: 0, depth: 0 };
     let name = p.ident().map_err(|_| shape())?;
     let on = if p.kw("on") { Some(p.expr()?) } else { None };
     p.expect(Tok::Assign, "'='").map_err(|_| shape())?;

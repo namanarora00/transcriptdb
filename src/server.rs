@@ -50,7 +50,7 @@ use crate::store::{Request, Store, StoreOptions};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -309,11 +309,25 @@ fn authorized(req: &HttpReq, sh: &Shared) -> bool {
 
 struct Bad(u16, String);
 
+/// The longest request line or header line read: a line with no end would otherwise be
+/// read into memory for as long as the client sends it.
+const MAX_LINE: u64 = 64 << 10;
+
+/// One line of at most [`MAX_LINE`] bytes: `Ok(None)` if it is longer.
+fn read_line_capped(r: &mut BufReader<TcpStream>, out: &mut String) -> std::io::Result<Option<usize>> {
+    let n = r.by_ref().take(MAX_LINE).read_line(out)?;
+    if n as u64 == MAX_LINE && !out.ends_with('\n') {
+        return Ok(None);
+    }
+    Ok(Some(n))
+}
+
 fn read_request(r: &mut BufReader<TcpStream>, max_body: usize) -> Result<Option<HttpReq>, Bad> {
     let mut line = String::new();
-    match r.read_line(&mut line) {
-        Ok(0) => return Ok(None),
-        Ok(_) => {}
+    match read_line_capped(r, &mut line) {
+        Ok(Some(0)) => return Ok(None),
+        Ok(Some(_)) => {}
+        Ok(None) => return Err(Bad(414, "request line too long".into())),
         Err(_) => return Ok(None),
     }
     let line = line.trim_end();
@@ -328,9 +342,10 @@ fn read_request(r: &mut BufReader<TcpStream>, max_body: usize) -> Result<Option<
     let mut header_bytes = 0;
     loop {
         let mut h = String::new();
-        match r.read_line(&mut h) {
-            Ok(0) | Err(_) => return Ok(None),
-            Ok(n) => header_bytes += n,
+        match read_line_capped(r, &mut h) {
+            Ok(Some(0)) | Err(_) => return Ok(None),
+            Ok(Some(n)) => header_bytes += n,
+            Ok(None) => return Err(Bad(431, "header line too long".into())),
         }
         if header_bytes > 64 << 10 {
             return Err(Bad(431, "headers too large".into()));
@@ -360,10 +375,14 @@ fn read_request(r: &mut BufReader<TcpStream>, max_body: usize) -> Result<Option<
     let mut body = vec![0u8; len];
     r.read_exact(&mut body).map_err(|_| Bad(400, "body shorter than its Content-Length".into()))?;
     if get("content-encoding").is_some_and(|e| e.eq_ignore_ascii_case("zstd")) {
-        body = zstd::stream::decode_all(&body[..]).map_err(|_| Bad(400, "bad zstd body".into()))?;
-        if body.len() > max_body {
-            return Err(Bad(413, format!("body over {max_body} bytes")));
+        // decoded only as far as the limit: a few KB can hold gigabytes of zeros
+        let mut out = Vec::new();
+        let dec = zstd::stream::Decoder::new(&body[..]).map_err(|_| Bad(400, "bad zstd body".into()))?;
+        dec.take(max_body as u64 + 1).read_to_end(&mut out).map_err(|_| Bad(400, "bad zstd body".into()))?;
+        if out.len() > max_body {
+            return Err(Bad(413, format!("body over {max_body} bytes once decoded")));
         }
+        body = out;
     }
     let (path, qs) = target.split_once('?').unwrap_or((target, ""));
     let query = qs.split('&').filter(|x| !x.is_empty()).map(|kv| {
@@ -459,6 +478,9 @@ impl Shared {
             return Err(err(409, "the project is being deleted"));
         }
         let dir = self.cfg.root.join(project);
+        if let Some(other) = case_clash(&self.cfg.root, project) {
+            return Err(err(409, &format!("this disk does not tell letter case apart, and project {other:?} is there")));
+        }
         if !create && !dir.join("MANIFEST").exists() {
             return Err(err(404, "no such project"));
         }
@@ -467,6 +489,25 @@ impl Shared {
         g.insert(project.to_string(), s.clone());
         Ok(s)
     }
+}
+
+/// A snapshot to read from; 503 while the store cannot show its latest writes (it stopped
+/// after an error, or is closing): a retry after it is opened again can succeed.
+fn snapshot(store: &Store) -> Result<Arc<crate::Db>, Answer> {
+    store.snapshot().map_err(|e| err(if store.poisoned().is_some() { 503 } else { 500 }, &e.to_string()))
+}
+
+/// On a disk that does not tell letter case apart (macOS by default), `fz` and `Fz` are one
+/// directory: the name of the one there, if it is not `project` itself.
+fn case_clash(root: &Path, project: &str) -> Option<String> {
+    if !root.join(project).exists() {
+        return None;
+    }
+    let names: Vec<String> = std::fs::read_dir(root).ok()?.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    if names.iter().any(|n| n == project) {
+        return None;
+    }
+    names.into_iter().find(|n| n.eq_ignore_ascii_case(project))
 }
 
 fn route(req: &HttpReq, sh: &Shared) -> Result<Answer, Answer> {
@@ -643,7 +684,7 @@ fn flag(req: &HttpReq, name: &str, default: bool) -> bool {
 }
 
 fn get_one(store: &Store, id: &str, req: &HttpReq) -> Result<Answer, Answer> {
-    let db = store.snapshot().map_err(|e| err(500, &e.to_string()))?;
+    let db = snapshot(store)?;
     // a lookup that fails is a 500, not a 404: the request may be there behind the damage
     let ri = db.find_request(id).map_err(|e| err(500, &e.to_string()))?.ok_or_else(|| err(404, "no such request"))?;
     if req.param("part") == Some("body") {
@@ -660,7 +701,7 @@ fn get_many(store: &Store, req: &HttpReq) -> Result<Answer, Answer> {
     let (els, _) = json::elements(b, &ids.value).map_err(|e| err(400, &e.to_string()))?;
     let want = |n: &str| json::find_member(b, &ms, n).is_none_or(|m| &b[m.value.clone()] != b"false");
     let (body, response) = (want("body"), want("response"));
-    let db = store.snapshot().map_err(|e| err(500, &e.to_string()))?;
+    let db = snapshot(store)?;
     let mut out = Vec::with_capacity(els.len());
     for el in els {
         let id = crate::text::unescape(json::inner(b, &el));
@@ -673,7 +714,7 @@ fn get_many(store: &Store, req: &HttpReq) -> Result<Answer, Answer> {
 }
 
 fn session_reqs(store: &Store, session: &str, req: &HttpReq) -> Result<Answer, Answer> {
-    let db = store.snapshot().map_err(|e| err(500, &e.to_string()))?;
+    let db = snapshot(store)?;
     let agent = req.param("agent").unwrap_or("");
     let s = db.session_index(session, agent).map_err(|e| err(500, &e.to_string()))?.ok_or_else(|| err(404, "no such session"))?;
     let core = db.core(s).map_err(|e| err(500, &e.to_string()))?;
@@ -710,7 +751,7 @@ fn query(store: &Store, req: &HttpReq, threads: usize) -> Result<Answer, Answer>
     } else {
         (String::from_utf8_lossy(b).into_owned(), req.param("limit").and_then(|l| l.parse().ok()).unwrap_or(1000usize))
     };
-    let db = store.snapshot().map_err(|e| err(500, &e.to_string()))?;
+    let db = snapshot(store)?;
     let t = Instant::now();
     let run = crate::query::run(&db, &text, threads).map_err(|e| err(400, &e.show(&text)))?;
     let ms = t.elapsed().as_secs_f64() * 1e3;
@@ -769,7 +810,7 @@ fn vacuum(store: &Store) -> Result<Answer, Answer> {
 }
 
 fn stats(store: &Store) -> Result<Answer, Answer> {
-    let db = store.snapshot().map_err(|e| err(500, &e.to_string()))?;
+    let db = snapshot(store)?;
     let st = db.stats();
     Ok(ok_json(format!(
         r#"{{"sessions":{},"sessions_deleted":{},"requests":{},"steps":{},"store_bytes":{},"segment_bytes":{},"blob_bytes":{},"index_bytes":{},"unflushed_bytes":{},"segments":{}}}"#,
@@ -819,7 +860,8 @@ fn remove_project(sh: &Shared, p: &str, open: Option<Arc<Store>>) -> Result<Answ
     }
     crate::block::wait_removed();
     let dir = sh.cfg.root.join(p);
-    if !dir.exists() {
+    // on a disk that does not tell case apart, `dir` can be another project's directory
+    if !dir.exists() || case_clash(&sh.cfg.root, p).is_some() {
         return Err(err(404, "no such project"));
     }
     // One rename takes the whole project away: after a power cut it is all there or all gone

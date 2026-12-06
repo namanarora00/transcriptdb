@@ -17,6 +17,7 @@ pub mod corrupt;
 pub mod db;
 pub mod faults;
 pub mod fsio;
+pub mod fuzz;
 #[cfg(feature = "duckdb")]
 pub mod duck;
 pub mod h2h;

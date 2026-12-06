@@ -309,3 +309,63 @@ fn a_deleted_project_stays_deleted_when_its_name_comes_back() {
     srv.stop(Duration::from_secs(5));
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn project_names_that_differ_only_in_case_never_share_a_directory() {
+    let root = tmpdir("case");
+    let cfg = config(&root);
+    let srv = start(ServerConfig { store: Options { flush_bytes: 8 << 10, ..cfg.store.clone() }, ..cfg }).unwrap();
+    let mut c = Client::new(srv.addr, None);
+    let kept = fill(&mut c, "cs", 0..2);
+    std::fs::write(root.join("probe"), b"").unwrap();
+    let folds = root.join("PROBE").exists();
+    if folds {
+        // macOS by default: "CS" would be the directory of "cs", so it is refused, and
+        // deleting it must not take "cs" away
+        assert_eq!(c.call("POST", "/v1/p/CS/put", b"[]").0, 409);
+        assert_eq!(c.call("GET", "/v1/p/CS/stats", b"").0, 409);
+        assert_eq!(c.call("DELETE", "/v1/p/CS", b"").0, 404);
+    } else {
+        fill(&mut c, "CS", 10..12);
+        c.ok("DELETE", "/v1/p/CS", b"");
+    }
+    for q in &kept {
+        assert_eq!(member(&c.ok("GET", &format!("/v1/p/cs/requests/{}", q.id), b""), "body"), want(q));
+    }
+    srv.stop(Duration::from_secs(5));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn deeply_nested_queries_are_refused_or_run_and_never_take_the_server_down() {
+    let root = tmpdir("deep");
+    let cfg = config(&root);
+    let srv = start(ServerConfig { store: Options { flush_bytes: 8 << 10, ..cfg.store.clone() }, ..cfg }).unwrap();
+    let mut c = Client::new(srv.addr, None);
+    fill(&mut c, "dq", 0..2);
+    let n = transcriptdb::query::parse::MAX_NEST as usize;
+    // each at the limit (runs) and one past it (refused)
+    let shapes: Vec<Box<dyn Fn(usize) -> String>> = vec![
+        Box::new(|k| format!("where {}true{} | count", "(".repeat(k), ")".repeat(k))),
+        Box::new(|k| format!("where {}true | count", "not ".repeat(k))),
+        Box::new(|k| format!("extend x = {}strlen(tool) | count", "-".repeat(k - 1))),
+        Box::new(|k| format!("extend x = {}1{} | count", "tostring(".repeat(k), ")".repeat(k))),
+        Box::new(|k| format!("extend x = {}1 | count", "1 + ".repeat(k))),
+        Box::new(|k| format!("extend x = {}1 | count", "2 * ".repeat(k))),
+        // the deepest tree: a chain whose first term is itself as deep as it may be
+        Box::new(|k| format!("extend x = 1 + {}out_bytes{} | count", "-".repeat(k - 1), " + 1".repeat(k - 1))),
+    ];
+    for (i, f) in shapes.iter().enumerate() {
+        let (s, b) = c.call("POST", "/v1/p/dq/query", f(n).as_bytes());
+        assert_eq!(s, 200, "shape {i} at the limit: {}", String::from_utf8_lossy(&b));
+        let (s, b) = c.call("POST", "/v1/p/dq/query", f(n + 1).as_bytes());
+        assert!(s == 400 && String::from_utf8_lossy(&b).contains("nests deeper"), "shape {i} past the limit: {s} {}", String::from_utf8_lossy(&b));
+        assert_eq!(c.call("POST", "/v1/p/dq/query", f(100_000).as_bytes()).0, 400, "shape {i} at 100,000");
+    }
+    // rules go through the same parser
+    let (s, _) = c.call("POST", "/v1/p/dq/rules", format!("deep = {}1{}", "(".repeat(100_000), ")".repeat(100_000)).as_bytes());
+    assert_eq!(s, 400);
+    c.ok("GET", "/health", b"");
+    srv.stop(Duration::from_secs(5));
+    let _ = std::fs::remove_dir_all(&root);
+}

@@ -986,6 +986,12 @@ impl SegWriter {
         self.pos + (self.pending_raw / 4) as u64
     }
 
+    /// Compressed bytes written so far, exactly: the parts waiting are compressed first.
+    pub fn written_exact(&mut self) -> Result<u64> {
+        self.flush_pending()?;
+        Ok(self.pos)
+    }
+
     /// Write the waiting group of one kind of block: 0 message metadata and requests, 1 step
     /// rows, 2 the text of step values.
     fn seal(&mut self, kind: u8) -> Result<()> {

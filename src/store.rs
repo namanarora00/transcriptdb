@@ -246,12 +246,20 @@ impl Store {
         if g.version >= want {
             return Ok(g.db.clone());
         }
+        // Never an older snapshot in its place: it would answer "no such request" for writes
+        // already acknowledged. A store that stopped after an error publishes no more (what
+        // it holds then includes writes that failed), so until it is opened again it can
+        // only say it cannot read them.
+        let stale = |why: &str| Err(Error::Io(std::io::Error::other(format!("the store cannot show its latest writes: {why}"))));
         if self.tx.send(Job::Publish).is_err() {
-            return Ok(g.db.clone());
+            return stale("it is closed");
         }
         while g.version < want {
-            if sh.stopping.load(Ordering::Relaxed) || sh.poisoned.lock().unwrap().is_some() {
-                break;
+            if sh.stopping.load(Ordering::Relaxed) {
+                return stale("it is closing");
+            }
+            if let Some(why) = sh.poisoned.lock().unwrap().clone() {
+                return stale(&format!("it stopped taking writes after an error ({why}); open it again"));
             }
             let (ng, _) = sh.fresh.wait_timeout(g, Duration::from_millis(500)).unwrap();
             g = ng;

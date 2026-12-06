@@ -2722,6 +2722,9 @@ impl Db {
     fn flush_view(&self, job: &FlushJob) -> Result<Db> {
         let mut v = Db::blank(self.dir.clone(), None, self.opts.clone(), self.manifest.clone(), None, (self.opts.cache_bytes / 8).max(8 << 20));
         v.segs = self.segs.clone();
+        // the sessions taking writes can still point at segments a merge replaced (kept
+        // until they stop), and the flush reads their long values from there
+        v.retired = self.retired.clone();
         v.seg_codes = self.seg_codes.clone();
         v.rules = self.rules.clone();
         v.rule_fields = self.rule_fields.clone();
@@ -3561,7 +3564,15 @@ impl Db {
             let outside = parts.len() - inside;
             let quiet = inputs.contains(&parts[parts.len() - 1].0.num) && !self.busy.contains(&s);
             let fold_s = fold && self.opts.max_parts > 0 && outside > 0 && (quiet || outside + runs.len() > self.opts.max_parts);
-            if w.as_ref().is_some_and(|w| w.sessions() > 0 && w.written() >= self.opts.seg_bytes) {
+            // Cut on real bytes. `written` guesses a quarter for parts not compressed yet, and
+            // for text that packs tighter the guess runs high: segments cut short, and a merge
+            // of small segments writes small segments again, which the size tiers then merge
+            // again, for ever.
+            if let Some(wr) = w.as_mut()
+                && wr.sessions() > 0
+                && wr.written() >= self.opts.seg_bytes
+                && wr.written_exact()? >= self.opts.seg_bytes
+            {
                 w.take().unwrap().finish(self.opts.sync)?;
             }
             if w.is_none() {
@@ -3700,7 +3711,7 @@ impl Db {
         for &s in sessions {
             let core = self.load_core(s)?;
             for ch in core.chunks.iter().filter(|c| inputs.contains(&c.seg)) {
-                let sg = self.seg_by_num(ch.seg).ok_or_else(|| bad("segment is gone"))?;
+                let sg = self.seg_by_num(ch.seg).ok_or_else(|| bad(format!("segment {} of session {s} is gone (sampling for a dictionary)", ch.seg)))?;
                 let fs = ch.fs as usize;
                 for f in 0..ch.frames.len() {
                     let len = (ch.raw_len as usize - f * fs).min(fs);
@@ -4543,7 +4554,7 @@ impl Db {
                     return Ok(Some(Vec::new()));
                 }
                 let ch = &core.chunks[chunk as usize];
-                let sg = self.seg_by_num(ch.seg).ok_or_else(|| bad("segment is gone"))?;
+                let sg = self.seg_by_num(ch.seg).ok_or_else(|| bad(format!("segment {} of session {s} is gone (reading part of a message)", ch.seg)))?;
                 let fs = ch.fs as usize;
                 let (ga, gb) = (base as usize + a, base as usize + b);
                 let (f0, f1) = (ga / fs, (gb - 1) / fs);

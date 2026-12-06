@@ -133,6 +133,12 @@ fn a_failed_sync_poisons_the_server_store() {
     fsio::fail_clear();
     assert!(store.put(vec![req(&qs[2])])[0].is_err());
     assert!(store.poisoned().is_some());
+    // reads never say "no such request" for what was acknowledged: the latest writes, or an
+    // error until the store is opened again
+    match store.snapshot() {
+        Ok(db) => assert!(db.find_request(&qs[0].id).unwrap().is_some(), "an acknowledged request missing from a snapshot of the stopped store"),
+        Err(e) => assert!(e.to_string().contains("latest writes"), "{e}"),
+    }
     store.close();
     drop(store);
     let _ = fs::remove_dir_all(&dir);

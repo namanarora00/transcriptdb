@@ -11,6 +11,8 @@
 //!                     [--mode both|db|server] [--replay RUN,CUT,DISK --out DIR]
 //!   tdb kill-test     --root DIR [--kills 1000] [--seed S] [--sync fsync] [--clients 3]
 //!   tdb corrupt-test  [--cases 10000] [--seed S] [--threads 4] [--store SCRATCH]
+//!   tdb fuzz-test     [--http 20000] [--bodies 50000] [--queries 100000] [--seed S] [--store SCRATCH]
+//!   tdb full-test     --root DIR (on a small volume) [--rounds 3] [--seed S] [--ballast-mb 8]
 //!   tdb fault-test    [--runs 5] [--seed S] [--store SCRATCH] [--stride 1] [--sessions 6] [--per 24]
 //!   tdb growth        --store DIR [--rounds 5] [--base 300] [--wake 0.1] [--cache-mb 256] [--flush-mb 64] [--seg-mb 256] [--max-parts 4]
 //!   tdb ceiling       --store DIR [--out DIR]
@@ -33,7 +35,7 @@
 //! Real logs are read from `--logs` (default `~/.claude/projects`) at run time only.
 //! Output is counts, sizes and times; no log content is printed.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -1356,6 +1358,47 @@ fn pct_encode(s: &str) -> String {
 
 // ---------------------------------------------------------------------- power-loss test
 
+/// `tdb fuzz-test`: random and mutated HTTP, request bodies and queries (see `fuzz.rs`).
+fn fuzz_test(a: &Args) {
+    use transcriptdb::fuzz;
+    let cfg = fuzz::Config {
+        http: a.num("http", 20_000),
+        bodies: a.num("bodies", 50_000),
+        queries: a.num("queries", 100_000),
+        seed: a.num("seed", 1),
+        scratch: a.get("store").map(PathBuf::from).unwrap_or_else(|| std::env::temp_dir().join("tdb-fuzz")),
+        ..fuzz::Config::default()
+    };
+    let t = Instant::now();
+    let rep = fuzz::run(&cfg, &mut |stage, r| {
+        eprintln!("  {stage} done: {} HTTP, {} bodies ({} stored), {} queries ({} ran), {} bad, {:.0}s", r.http, r.bodies, r.stored, r.queries, r.queries_ok, r.bad(), t.elapsed().as_secs_f64());
+    });
+    println!(
+        "fuzz: {} HTTP cases, {} bodies ({} stored, {} refused), {} queries ({} ran); panics {}, hangs {}, wrong bytes {}, server down {}; {:.0}s",
+        rep.http,
+        rep.bodies,
+        rep.stored,
+        rep.refused,
+        rep.queries,
+        rep.queries_ok,
+        rep.panics,
+        rep.hangs,
+        rep.wrong,
+        rep.server_down,
+        t.elapsed().as_secs_f64()
+    );
+    println!("  HTTP statuses: {}", rep.http_statuses.iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>().join(", "));
+    for e in &rep.errors_500 {
+        println!("  500: {e:?}");
+    }
+    for f in &rep.failures {
+        println!("  {f}");
+    }
+    if rep.bad() > 0 {
+        std::process::exit(1);
+    }
+}
+
 /// `tdb corrupt-test`: damage one file of a copy of a store per case and read it all
 /// (see `corrupt.rs`).
 fn corrupt_test(a: &Args) {
@@ -2273,6 +2316,201 @@ fn kill_test(a: &Args) {
     }
 }
 
+/// A put of `batch` as the API takes it.
+fn put_body(batch: &[synth::SynthRequest]) -> String {
+    use transcriptdb::powerloss::response_of;
+    let sq = transcriptdb::server::q;
+    let parts: Vec<String> = batch.iter().map(|q| format!(r#"{{"id":{},"session":{},"agent":{},"time":{},"body":{},"response":{}}}"#, sq(&q.id), sq(&q.session), sq(&q.agent), sq(&q.time), String::from_utf8_lossy(&q.body), String::from_utf8_lossy(&response_of(&q.id)))).collect();
+    format!("[{}]", parts.join(","))
+}
+
+/// Fill `path` with up to `max` bytes, or until the disk is full; made durable.
+fn ballast(path: &Path, max: u64, r: &mut Rng) -> u64 {
+    use std::io::Write;
+    let mut f = std::fs::File::create(path).expect("create the ballast file");
+    let mut chunk = vec![0u8; 1 << 20];
+    let mut n = 0;
+    while n < max {
+        for b in chunk.iter_mut() {
+            *b = r.below(256) as u8;
+        }
+        match f.write(&chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(k) => n += k as u64,
+        }
+    }
+    let _ = f.sync_all();
+    n
+}
+
+/// `tdb full-test --root DIR [--rounds 3] [--seed 1] [--ballast-mb 8]`, DIR on a small
+/// volume of its own: the real server fills the disk. Puts that fail must not be
+/// acknowledged, reads go on, the server stays up. Then it is killed, space is freed (a
+/// ballast file written first is removed) and it starts again: every acknowledged request
+/// reads back exactly, failed puts are there whole or not at all, and puts work again.
+/// Later rounds start on a disk already full of the earlier rounds' data.
+fn full_test(a: &Args) {
+    use transcriptdb::powerloss::Http;
+    let root = PathBuf::from(a.get("root").expect("--root DIR"));
+    let (seed, rounds) = (a.num("seed", 1), a.num("rounds", 3));
+    let max_ballast = a.num("ballast-mb", 8) << 20;
+    let ballast_path = root.with_extension("ballast");
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_file(&ballast_path);
+    std::fs::create_dir_all(&root).expect("create the root");
+    let exe = std::env::current_exe().unwrap();
+    let mut r = Rng::new(seed ^ 0x6675_6c6c);
+    let mut want: HashMap<String, [u8; 32]> = HashMap::new();
+    let mut acked: Vec<(usize, String)> = Vec::new();
+    let mut maybe: Vec<(usize, String)> = Vec::new();
+    let mut rep = KillReport::default();
+    let mut statuses: BTreeMap<String, u64> = BTreeMap::new();
+    let (mut no, mut failed_puts, mut full_reads) = (0u64, 0u64, 0u64);
+    let t0 = Instant::now();
+    'rounds: for round in 0..rounds {
+        let freed = ballast(&ballast_path, max_ballast, &mut r);
+        let (mut child, lines) = kill_spawn(&exe, &root, "fsync", 0);
+        let addr = match kill_addr(&lines) {
+            Ok(x) => x,
+            Err(e) => {
+                rep.fail("server", format!("round {round}: {e}"));
+                let _ = child.kill();
+                let _ = child.wait();
+                break;
+            }
+        };
+        let mut h = Http::new(addr).expect("connect");
+        let (mut in_a_row, mut puts) = (0, 0u64);
+        let acked_before = acked.len();
+        while in_a_row < 100 {
+            puts += 1;
+            if puts % 50 == 0 {
+                // a vacuum rewrites files: on a full disk it may fail, never break anything
+                let p = r.below(KP as u64);
+                match h.call("POST", &format!("/v1/p/p{p}/vacuum"), b"") {
+                    Ok((st, _)) => *statuses.entry(format!("vacuum {st}")).or_default() += 1,
+                    Err(e) => {
+                        rep.fail("server", format!("round {round}: vacuum: {e}"));
+                        break;
+                    }
+                }
+            }
+            let p = r.below(KP as u64) as usize;
+            let reqs = synth::session(seed, no, 4 + r.below(8) as usize);
+            no += 1;
+            want.extend(reqs.iter().map(|q| (q.id.clone(), kill_body(q))));
+            match h.call("POST", &format!("/v1/p/p{p}/put"), put_body(&reqs).as_bytes()) {
+                Ok((200, b)) if b.windows(9).filter(|w| w == br#"{"stored""#).count() == reqs.len() => {
+                    acked.extend(reqs.iter().map(|q| (p, q.id.clone())));
+                    in_a_row = 0;
+                }
+                Ok((st, b)) => {
+                    *statuses.entry(format!("put {st}")).or_default() += 1;
+                    failed_puts += 1;
+                    in_a_row += 1;
+                    maybe.extend(reqs.iter().map(|q| (p, q.id.clone())));
+                    if st < 500 {
+                        rep.fail("server", format!("round {round}: a put refused with {st}: {}", String::from_utf8_lossy(&b)));
+                    }
+                }
+                Err(e) => {
+                    rep.fail("server", format!("round {round}: put: {e}"));
+                    break;
+                }
+            }
+            // reads go on while the disk is full
+            if in_a_row > 0 && !acked.is_empty() {
+                let (p, id) = acked[r.below(acked.len() as u64) as usize].clone();
+                match h.call("GET", &format!("/v1/p/p{p}/requests/{id}?part=body"), b"") {
+                    Ok((200, b)) if sha256(&b) == want[&id] => full_reads += 1,
+                    Ok((200, _)) => rep.fail("wrong", format!("round {round}: bytes of {id} read while the disk was full")),
+                    // a store stopped by the error cannot show its latest writes until opened
+                    // again: it must say so, never "no such request"
+                    Ok((503, _)) => *statuses.entry("read 503".into()).or_default() += 1,
+                    Ok((st, b)) => rep.fail("server", format!("round {round}: reading {id} while the disk was full: {st} {}", String::from_utf8_lossy(&b))),
+                    Err(e) => {
+                        rep.fail("server", format!("round {round}: reading while full: {e}"));
+                        break;
+                    }
+                }
+            }
+        }
+        match h.call("GET", "/health", b"") {
+            Ok((200, _)) => {}
+            other => rep.fail("server", format!("round {round}: not answering with the disk full: {other:?}")),
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_file(&ballast_path);
+        let (mut child, lines) = kill_spawn(&exe, &root, "fsync", 0);
+        let addr = match kill_addr(&lines) {
+            Ok(x) => x,
+            Err(e) => {
+                rep.fail("server", format!("round {round}: starting with space freed: {e}"));
+                let _ = child.kill();
+                let _ = child.wait();
+                break;
+            }
+        };
+        let mut h = Http::new(addr).expect("connect");
+        let get = |h: &mut Http, p: usize, id: &str, rep: &mut KillReport| match h.call("GET", &format!("/v1/p/p{p}/requests/{id}?part=body"), b"") {
+            Ok((200, b)) => Some(Some(b)),
+            Ok((404, _)) => Some(None),
+            other => {
+                rep.fail("server", format!("round {round}: reading {id} after the restart: {other:?}"));
+                None
+            }
+        };
+        for (p, id) in &acked {
+            rep.checked += 1;
+            match get(&mut h, *p, id, &mut rep) {
+                Some(Some(b)) if sha256(&b) == want[id] => {}
+                Some(Some(_)) => rep.fail("wrong", format!("round {round}: bytes of {id}")),
+                Some(None) => rep.fail("lost", format!("round {round}: acknowledged {id}")),
+                None => break 'rounds,
+            }
+        }
+        for (p, id) in std::mem::take(&mut maybe) {
+            match get(&mut h, p, &id, &mut rep) {
+                Some(Some(b)) if sha256(&b) == want[&id] => acked.push((p, id)),
+                Some(Some(_)) => rep.fail("wrong", format!("round {round}: bytes of {id} (a failed put)")),
+                Some(None) => {}
+                None => break 'rounds,
+            }
+        }
+        // and it takes writes again (into the space freed)
+        for p in 0..KP {
+            let reqs = synth::session(seed, no, 2);
+            no += 1;
+            want.extend(reqs.iter().map(|q| (q.id.clone(), kill_body(q))));
+            match h.call("POST", &format!("/v1/p/p{p}/put"), put_body(&reqs).as_bytes()) {
+                Ok((200, _)) => acked.extend(reqs.iter().map(|q| (p, q.id.clone()))),
+                other => rep.fail("server", format!("round {round}: a put to p{p} after space was freed: {other:?}")),
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        println!("  round {round}: {} MB freed, {} requests acknowledged this round ({} in all), {failed_puts} failed puts so far, {full_reads} reads while full, lost {}, wrong {}, server errors {}, {:.0}s", freed >> 20, acked.len() - acked_before, acked.len(), rep.lost, rep.wrong, rep.server_errors, t0.elapsed().as_secs_f64());
+    }
+    let _ = std::fs::remove_file(&ballast_path);
+    println!(
+        "full test: {rounds} rounds of a full disk; {} requests acknowledged, {failed_puts} puts failed, {full_reads} reads while full, {} checked after restarts; lost {}, wrong bytes {}, server errors {}; {:.0}s",
+        acked.len(),
+        rep.checked,
+        rep.lost,
+        rep.wrong,
+        rep.server_errors,
+        t0.elapsed().as_secs_f64()
+    );
+    println!("  answers: {}", statuses.iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>().join(", "));
+    for f in rep.failures.iter().take(20) {
+        println!("  {f}");
+    }
+    if rep.bad() > 0 {
+        std::process::exit(1);
+    }
+}
+
 fn main() {
     let a = Args::parse();
     match a.cmd.as_str() {
@@ -2302,7 +2540,9 @@ fn main() {
         "power-test" => power_test(&a),
         "fault-test" => fault_test(&a),
         "kill-test" => kill_test(&a),
+        "full-test" => full_test(&a),
         "corrupt-test" => corrupt_test(&a),
+        "fuzz-test" => fuzz_test(&a),
         "growth" => growth(&a),
         "probe" => probe(&a),
         "ceiling" => ceiling(&a),
