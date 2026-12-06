@@ -13,6 +13,7 @@ pub mod cache;
 pub mod check;
 pub mod claude;
 pub mod codec;
+pub mod corrupt;
 pub mod db;
 pub mod faults;
 pub mod fsio;

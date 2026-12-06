@@ -1194,6 +1194,12 @@ impl Db {
         let manifest = match Manifest::load(&dir)? {
             Some(m) => m,
             None => {
+                // The manifest is made durable before any other file, so data files with no
+                // manifest mean it was lost: starting afresh would remove them as orphans.
+                let data = fs::read_dir(&dir)?.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).find(|n| parse_num(n, "seg-", ".tdb").or_else(|| parse_num(n, "idx-", ".tdb")).or_else(|| parse_num(n, "blob-", ".dat")).or_else(|| parse_num(n, "wal-", ".log")).is_some());
+                if let Some(n) = data {
+                    return corrupt(format!("{}: no MANIFEST, but data files are there ({n}, ...): not opening, which would remove them", dir.display()));
+                }
                 let m = Manifest { wal_start: 1, next_file: 1, ..Manifest::default() };
                 m.store(&dir, opts.sync)?;
                 m
@@ -4032,6 +4038,8 @@ impl Db {
         Ok(out)
     }
 
+    /// The request with this id, if any; a lookup that fails (a damaged index) counts as
+    /// none. Use [`Db::find_request`] where that difference matters.
     pub fn request_index(&self, id: &str) -> Option<ReqId> {
         if let Some(r) = self.mem_request(id) {
             return Some(r);

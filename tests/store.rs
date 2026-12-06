@@ -757,3 +757,25 @@ fn flushes_run_while_writes_go_on() {
         let _ = std::fs::remove_dir_all(d);
     }
 }
+
+#[test]
+fn a_store_whose_manifest_is_gone_is_not_opened() {
+    let dir = tmpdir("no-manifest");
+    let mut db = Db::open(&dir, Options { sync: SyncMode::Os, flush_bytes: 4 << 10, ..Options::default() }).unwrap();
+    for q in synth::session(5, 1, 12) {
+        db.put(&Put { session: &q.session, agent: &q.agent, id: &q.id, time: &q.time, meta: b"", body: &q.body, response: b"" }).unwrap();
+        db.commit().unwrap();
+    }
+    db.flush().unwrap();
+    drop(db);
+    // files merges replaced are removed on a thread of their own
+    transcriptdb::block::wait_removed();
+    let files = |d: &PathBuf| std::fs::read_dir(d).unwrap().count();
+    let before = files(&dir);
+    std::fs::remove_file(dir.join("MANIFEST")).unwrap();
+    // opening afresh would remove every segment as an orphan
+    let e = Db::open(&dir, Options::default()).err().expect("opened a store with no MANIFEST");
+    assert!(e.to_string().contains("no MANIFEST"), "{e}");
+    assert_eq!(files(&dir), before - 1, "files were removed");
+    let _ = std::fs::remove_dir_all(&dir);
+}

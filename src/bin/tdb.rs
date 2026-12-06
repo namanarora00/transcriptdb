@@ -10,6 +10,7 @@
 //!   tdb power-test    [--runs 10] [--variants 3] [--threads 4] [--seed S] [--store SCRATCH]
 //!                     [--mode both|db|server] [--replay RUN,CUT,DISK --out DIR]
 //!   tdb kill-test     --root DIR [--kills 1000] [--seed S] [--sync fsync] [--clients 3]
+//!   tdb corrupt-test  [--cases 10000] [--seed S] [--threads 4] [--store SCRATCH]
 //!   tdb fault-test    [--runs 5] [--seed S] [--store SCRATCH] [--stride 1] [--sessions 6] [--per 24]
 //!   tdb growth        --store DIR [--rounds 5] [--base 300] [--wake 0.1] [--cache-mb 256] [--flush-mb 64] [--seg-mb 256] [--max-parts 4]
 //!   tdb ceiling       --store DIR [--out DIR]
@@ -1355,6 +1356,47 @@ fn pct_encode(s: &str) -> String {
 
 // ---------------------------------------------------------------------- power-loss test
 
+/// `tdb corrupt-test`: damage one file of a copy of a store per case and read it all
+/// (see `corrupt.rs`).
+fn corrupt_test(a: &Args) {
+    use transcriptdb::corrupt;
+    let cfg = corrupt::Config {
+        cases: a.num("cases", 10_000),
+        seed: a.num("seed", 1),
+        threads: a.num("threads", 4) as usize,
+        scratch: a.get("store").map(PathBuf::from).unwrap_or_else(|| std::env::temp_dir().join("tdb-corrupt")),
+        ..corrupt::Config::default()
+    };
+    let t = Instant::now();
+    let rep = corrupt::run(&cfg, &mut |r| {
+        eprintln!("  {} cases, {} opened, reads right {} / missing {} / failed {}, {} bad, {:.0}s", r.cases, r.opened, r.reads_right, r.reads_missing, r.reads_failed, r.bad(), t.elapsed().as_secs_f64());
+    });
+    println!(
+        "corrupt: {} cases ({} opened anyway); reads right {}, found nothing {}, failed {}; {} queries; wrong bytes {}, panics {}, hangs {}; {:.0}s",
+        rep.cases,
+        rep.opened,
+        rep.reads_right,
+        rep.reads_missing,
+        rep.reads_failed,
+        rep.queries,
+        rep.wrong,
+        rep.panics,
+        rep.hangs,
+        t.elapsed().as_secs_f64()
+    );
+    println!("  files: {}", rep.files.iter().map(|(k, v)| format!("{k} {v}")).collect::<Vec<_>>().join(", "));
+    println!("  damage: {}", rep.damage.iter().map(|(k, v)| format!("{k} {v}")).collect::<Vec<_>>().join(", "));
+    let mut by: Vec<(&String, &u64)> = rep.missing_by.iter().collect();
+    by.sort_by(|a, b| b.1.cmp(a.1));
+    println!("  reads that found nothing, by file and damage: {}", by.iter().map(|(k, v)| format!("{k} {v}")).collect::<Vec<_>>().join("; "));
+    for f in &rep.failures {
+        println!("  {f}");
+    }
+    if rep.bad() > 0 {
+        std::process::exit(1);
+    }
+}
+
 /// `tdb fault-test`: run seeded workloads with an I/O error or a full disk at each change
 /// they make, and check the store opened afterwards (see `faults.rs`).
 fn fault_test(a: &Args) {
@@ -2260,6 +2302,7 @@ fn main() {
         "power-test" => power_test(&a),
         "fault-test" => fault_test(&a),
         "kill-test" => kill_test(&a),
+        "corrupt-test" => corrupt_test(&a),
         "growth" => growth(&a),
         "probe" => probe(&a),
         "ceiling" => ceiling(&a),

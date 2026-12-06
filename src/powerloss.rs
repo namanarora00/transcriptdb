@@ -583,7 +583,7 @@ type Fail<'a> = &'a dyn Fn(&str, String);
 
 /// A request's (body hash, response hash), if the store has it.
 pub(crate) fn read_req(db: &Db, id: &str) -> Result<Option<([u8; 32], [u8; 32])>, String> {
-    let Some(ri) = db.request_index(id) else { return Ok(None) };
+    let Some(ri) = db.find_request(id).map_err(|e| e.to_string())? else { return Ok(None) };
     let b = db.rebuild(ri).map_err(|e| e.to_string())?;
     let resp = db.response(ri).map_err(|e| e.to_string())?.unwrap_or_default();
     Ok(Some((sha256(&b), sha256(&resp))))

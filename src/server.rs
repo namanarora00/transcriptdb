@@ -644,7 +644,8 @@ fn flag(req: &HttpReq, name: &str, default: bool) -> bool {
 
 fn get_one(store: &Store, id: &str, req: &HttpReq) -> Result<Answer, Answer> {
     let db = store.snapshot().map_err(|e| err(500, &e.to_string()))?;
-    let ri = db.request_index(id).ok_or_else(|| err(404, "no such request"))?;
+    // a lookup that fails is a 500, not a 404: the request may be there behind the damage
+    let ri = db.find_request(id).map_err(|e| err(500, &e.to_string()))?.ok_or_else(|| err(404, "no such request"))?;
     if req.param("part") == Some("body") {
         return Ok(Answer(200, "application/octet-stream", db.rebuild(ri).map_err(|e| err(500, &e.to_string()))?));
     }
@@ -663,7 +664,7 @@ fn get_many(store: &Store, req: &HttpReq) -> Result<Answer, Answer> {
     let mut out = Vec::with_capacity(els.len());
     for el in els {
         let id = crate::text::unescape(json::inner(b, &el));
-        out.push(match db.request_index(&id) {
+        out.push(match db.find_request(&id).map_err(|e| err(500, &e.to_string()))? {
             Some(ri) => request_json(&db, ri, body, response).map_err(|e| err(500, &e.to_string()))?,
             None => "null".into(),
         });
