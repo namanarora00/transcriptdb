@@ -8,7 +8,7 @@
 //!   tdb bench         --store DIR [--n 300] [--seed S]
 //!   tdb crash-test    --store DIR [--kills 1000] [--seed S] [--sync full|fsync|os] [--rules x]
 //!   tdb power-test    [--runs 10] [--variants 3] [--threads 4] [--seed S] [--store SCRATCH]
-//!                     [--replay RUN,CUT,DISK --out DIR]
+//!                     [--mode both|db|server] [--replay RUN,CUT,DISK --out DIR]
 //!   tdb growth        --store DIR [--rounds 5] [--base 300] [--wake 0.1] [--cache-mb 256] [--flush-mb 64] [--seg-mb 256] [--max-parts 4]
 //!   tdb ceiling       --store DIR [--out DIR]
 //!   tdb screen        --store DIR [--repeat 5]
@@ -1350,8 +1350,10 @@ fn pct_encode(s: &str) -> String {
 // ---------------------------------------------------------------------- power-loss test
 
 /// `tdb power-test`: trace seeded workloads, cut the power at every point of each trace on
-/// several simulated disks, and check the store on each (see `powerloss.rs`). With
-/// `--replay RUN,CUT,DISK --out DIR`, write that one disk to DIR to look at.
+/// several simulated disks, and check the store on each (see `powerloss.rs`). `--mode`
+/// picks the workload: one store, the real server with clients and project deletes, or both
+/// (runs take turns). With `--replay RUN,CUT,DISK --out DIR`, write that one disk of a store
+/// run to DIR to look at; failed disks of server runs are kept beside the scratch directory.
 fn power_test(a: &Args) {
     use transcriptdb::powerloss;
     let cfg = powerloss::Config {
@@ -1363,6 +1365,15 @@ fn power_test(a: &Args) {
         sessions: a.num("sessions", 6),
         per_session: a.num("per", 24) as usize,
         max_failures: 40,
+        mode: match a.get("mode").unwrap_or("both") {
+            "db" => powerloss::Mode::Db,
+            "server" => powerloss::Mode::Server,
+            "both" => powerloss::Mode::Both,
+            m => {
+                eprintln!("--mode is db, server or both, not {m}");
+                std::process::exit(2);
+            }
+        },
     };
     if let Some(r) = a.get("replay") {
         let v: Vec<u64> = r.split(',').map(|x| x.trim().parse().expect("--replay RUN,CUT,DISK")).collect();

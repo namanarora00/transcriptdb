@@ -96,6 +96,9 @@ impl Default for ServerConfig {
 struct Shared {
     cfg: ServerConfig,
     stores: Mutex<HashMap<String, Arc<Store>>>,
+    /// Projects being deleted: no store is opened or made for them until the delete is done.
+    /// Checked while holding `stores`.
+    deleting: Mutex<std::collections::HashSet<String>>,
     pool: Arc<crate::cache::Pool>,
     conns: AtomicUsize,
     stop: AtomicBool,
@@ -147,11 +150,20 @@ pub fn start(cfg: ServerConfig) -> std::io::Result<Running> {
         return Err(std::io::Error::other("a server listening beyond loopback needs a token"));
     }
     crate::fsio::create_dir_durable(&cfg.root, cfg.store.sync)?;
+    // projects a crash caught being removed
+    let graves: Vec<PathBuf> = std::fs::read_dir(&cfg.root)?.filter_map(|e| e.ok()).filter(|e| e.file_name().to_string_lossy().starts_with(GRAVE)).map(|e| e.path()).collect();
+    if !graves.is_empty() {
+        std::thread::spawn(move || {
+            for g in graves {
+                let _ = crate::fsio::remove_dir_all(&g);
+            }
+        });
+    }
     let listener = TcpListener::bind(cfg.bind)?;
     listener.set_nonblocking(true)?;
     let addr = listener.local_addr()?;
     let pool = crate::cache::Pool::new(cfg.cache_bytes);
-    let shared = Arc::new(Shared { cfg, stores: Mutex::new(HashMap::new()), pool, conns: AtomicUsize::new(0), stop: AtomicBool::new(false), started: Instant::now(), requests: AtomicUsize::new(0) });
+    let shared = Arc::new(Shared { cfg, stores: Mutex::new(HashMap::new()), deleting: Default::default(), pool, conns: AtomicUsize::new(0), stop: AtomicBool::new(false), started: Instant::now(), requests: AtomicUsize::new(0) });
     let sh = shared.clone();
     let accept = std::thread::Builder::new().name("tdb-accept".into()).spawn(move || accept_loop(listener, sh))?;
     Ok(Running { addr, shared, accept: Some(accept) })
@@ -443,6 +455,9 @@ impl Shared {
         if let Some(s) = g.get(project) {
             return Ok(s.clone());
         }
+        if self.deleting.lock().unwrap().contains(project) {
+            return Err(err(409, "the project is being deleted"));
+        }
         let dir = self.cfg.root.join(project);
         if !create && !dir.join("MANIFEST").exists() {
             return Err(err(404, "no such project"));
@@ -465,7 +480,7 @@ fn route(req: &HttpReq, sh: &Shared) -> Result<Answer, Answer> {
             names.sort();
             Ok(ok_json(format!("[{}]", names.iter().map(|n| q(n)).collect::<Vec<_>>().join(","))))
         }
-        ("POST", ["v1", "p", p, "put"]) => put(req, &*sh.store(p, true)?),
+        ("POST", ["v1", "p", p, "put"]) => put(req, &*sh.store(p, true)?, p),
         ("GET", ["v1", "p", p, "requests", id]) => get_one(&*sh.store(p, false)?, id, req),
         ("POST", ["v1", "p", p, "requests", "get"]) => get_many(&*sh.store(p, false)?, req),
         ("GET", ["v1", "p", p, "sessions", session]) => session_reqs(&*sh.store(p, false)?, session, req),
@@ -519,7 +534,7 @@ fn parse_doc(b: &[u8]) -> Result<json::Span, Answer> {
     Ok(start..end)
 }
 
-fn put(req: &HttpReq, store: &Store) -> Result<Answer, Answer> {
+fn put(req: &HttpReq, store: &Store, project: &str) -> Result<Answer, Answer> {
     let b = &req.body;
     let doc = parse_doc(b)?;
     // a list of requests, or {"requests": [...]}
@@ -559,18 +574,28 @@ fn put(req: &HttpReq, store: &Store) -> Result<Answer, Answer> {
             Err(e) => bad.push(Some(e)),
         }
     }
+    // the power-loss test checks what was saved against these notes
+    let ids: Vec<String> = if crate::fsio::tracing() { reqs.iter().map(|r| r.id.clone()).collect() } else { Vec::new() };
+    let mut saved = Vec::new();
     let mut outs = store.put(reqs).into_iter();
+    let mut ids_left = ids.iter();
     let mut parts = Vec::with_capacity(bad.len());
     for b in bad {
         parts.push(match b {
             Some(e) => format!(r#"{{"error":{}}}"#, q(&e)),
-            None => match outs.next() {
-                Some(Ok(PutOutcome::Stored(r))) => format!(r#"{{"stored":"{r:x}"}}"#),
-                Some(Ok(PutOutcome::Duplicate(r))) => format!(r#"{{"duplicate":"{r:x}"}}"#),
-                Some(Err(e)) => format!(r#"{{"error":{}}}"#, q(&e.to_string())),
-                None => r#"{"error":"no answer"}"#.to_string(),
+            None => match (outs.next(), ids_left.next()) {
+                (Some(Ok(PutOutcome::Stored(r))), id) => {
+                    saved.extend(id.map(|s| s.as_str()));
+                    format!(r#"{{"stored":"{r:x}"}}"#)
+                }
+                (Some(Ok(PutOutcome::Duplicate(r))), _) => format!(r#"{{"duplicate":"{r:x}"}}"#),
+                (Some(Err(e)), _) => format!(r#"{{"error":{}}}"#, q(&e.to_string())),
+                (None, _) => r#"{"error":"no answer"}"#.to_string(),
             },
         });
+    }
+    if !saved.is_empty() {
+        crate::fsio::mark(|| format!("SAVED {project} {}", saved.join(" ")));
     }
     if let Some(why) = store.poisoned() {
         return Ok(Answer(503, "application/json", format!(r#"{{"error":{},"results":[{}]}}"#, q(&format!("the store takes no writes: {why}")), parts.join(",")).into_bytes()));
@@ -760,19 +785,55 @@ fn stats(store: &Store) -> Result<Answer, Answer> {
     )))
 }
 
+/// What a deleted project's directory is renamed to before it is removed (a name no project
+/// can have).
+const GRAVE: &str = ".deleted-";
+
 fn delete_project(sh: &Shared, p: &str) -> Result<Answer, Answer> {
     if !valid_project(p) {
         return Err(err(400, "bad project name"));
     }
-    let dir = sh.cfg.root.join(p);
-    let open = sh.stores.lock().unwrap().remove(p);
+    let open = {
+        let mut g = sh.stores.lock().unwrap();
+        if !sh.deleting.lock().unwrap().insert(p.to_string()) {
+            return Err(err(409, "the project is being deleted"));
+        }
+        g.remove(p)
+    };
+    let r = remove_project(sh, p, open);
+    sh.deleting.lock().unwrap().remove(p);
+    r
+}
+
+fn remove_project(sh: &Shared, p: &str, open: Option<Arc<Store>>) -> Result<Answer, Answer> {
+    crate::fsio::mark(|| format!("PDEL+ {p}"));
     if let Some(s) = open {
         s.close();
+        // Requests at work on the store hold it, and their snapshots, until they finish. A
+        // snapshot dropped later deletes the files its merges replaced by name, and a new
+        // project of the same name hands those names out again: wait for them.
+        while Arc::strong_count(&s) > 1 {
+            std::thread::sleep(Duration::from_millis(2));
+        }
     }
+    crate::block::wait_removed();
+    let dir = sh.cfg.root.join(p);
     if !dir.exists() {
         return Err(err(404, "no such project"));
     }
-    crate::block::wait_removed();
-    crate::fsio::remove_dir_all(&dir).map_err(|e| err(500, &format!("removing the project: {e}")))?;
+    // One rename takes the whole project away: after a power cut it is all there or all gone
+    // (a directory removed file by file could come back in part). Removing the files is
+    // then only cleanup, finished at the next start if cut short.
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let grave = sh.cfg.root.join(format!("{GRAVE}{p}-{nanos}-{}", N.fetch_add(1, Ordering::Relaxed)));
+    let fail = |e: std::io::Error| err(500, &format!("removing the project: {e}"));
+    crate::fsio::rename(&dir, &grave).map_err(fail)?;
+    crate::fsio::sync_dir(&sh.cfg.root, sh.cfg.store.sync).map_err(fail)?;
+    crate::fsio::mark(|| format!("PDEL- {p}"));
+    crate::block::forget_dir(&dir);
+    std::thread::spawn(move || {
+        let _ = crate::fsio::remove_dir_all(&grave);
+    });
     Ok(ok_json(r#"{"ok":true}"#.into()))
 }

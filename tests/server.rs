@@ -264,3 +264,48 @@ fn connections_past_the_cap_are_turned_away() {
     srv.stop(Duration::from_secs(5));
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Put sessions `seeds` into `project` until it has a segment on disk, and read each request
+/// back once (so its files are open).
+fn fill(c: &mut Client, project: &str, seeds: std::ops::Range<u64>) -> Vec<SynthRequest> {
+    let reqs: Vec<SynthRequest> = seeds.flat_map(|s| synth::session(4, s, 24)).collect();
+    for chunk in reqs.chunks(16) {
+        let batch: Vec<String> = chunk.iter().map(|q| envelope(q, r#"{"ok":1}"#)).collect();
+        c.ok("POST", &format!("/v1/p/{project}/put"), format!("[{}]", batch.join(",")).as_bytes());
+    }
+    let t = std::time::Instant::now();
+    while member(&c.ok("GET", &format!("/v1/p/{project}/stats"), b""), "segments") == b"0" {
+        assert!(t.elapsed() < Duration::from_secs(20), "no flush");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    for q in &reqs {
+        assert_eq!(member(&c.ok("GET", &format!("/v1/p/{project}/requests/{}", q.id), b""), "body"), want(q));
+    }
+    reqs
+}
+
+#[test]
+fn a_deleted_project_stays_deleted_when_its_name_comes_back() {
+    let root = tmpdir("reuse");
+    let cfg = config(&root);
+    let srv = start(ServerConfig { store: Options { flush_bytes: 8 << 10, ..cfg.store.clone() }, ..cfg }).unwrap();
+    let mut c = Client::new(srv.addr, None);
+    let old = fill(&mut c, "re", 0..4);
+    c.ok("DELETE", "/v1/p/re", b"");
+    assert_eq!(c.call("GET", &format!("/v1/p/re/requests/{}", old[0].id), b"").0, 404);
+    // the same name again, with other sessions: the new store's files have the old ones' names
+    let new = fill(&mut c, "re", 100..104);
+    for q in &old {
+        assert_eq!(c.call("GET", &format!("/v1/p/re/requests/{}", q.id), b"").0, 404, "a deleted request came back");
+    }
+    // it answers queries exactly as a project that only ever had the new sessions
+    fill(&mut c, "fresh", 100..104);
+    for q in [r#"{"q":"summarize n = count() by session | order by session asc"}"#, r#"{"q":"summarize n = count(), s = dcount(session)"}"#] {
+        let (a, b) = (c.ok("POST", "/v1/p/re/query", q.as_bytes()), c.ok("POST", "/v1/p/fresh/query", q.as_bytes()));
+        let cut = |x: &[u8]| String::from_utf8_lossy(x).split(r#","ms""#).next().unwrap().to_string();
+        assert_eq!(cut(&a), cut(&b), "{q}");
+    }
+    assert_eq!(member(&c.ok("GET", "/v1/p/re/stats", b""), "requests"), new.len().to_string().into_bytes());
+    srv.stop(Duration::from_secs(5));
+    let _ = std::fs::remove_dir_all(&root);
+}

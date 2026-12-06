@@ -240,6 +240,14 @@ pub fn create_new(path: &Path) -> io::Result<WFile> {
     Ok(WFile { f, path: path.to_path_buf(), pos: 0 })
 }
 
+/// Open `path` for writing, creating it empty if it is not there (it is never cut back).
+pub fn open_or_create(path: &Path) -> io::Result<File> {
+    match run("create", |_| OpenOptions::new().write(true).create_new(true).open(path), |_| Some(Op::Create(path.to_path_buf()))) {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => OpenOptions::new().write(true).open(path),
+        r => r,
+    }
+}
+
 /// Open an existing file to append to it.
 pub fn open_append(path: &Path) -> io::Result<WFile> {
     let f = OpenOptions::new().append(true).open(path)?;

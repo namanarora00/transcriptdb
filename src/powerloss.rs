@@ -30,8 +30,11 @@
 use crate::db::sha256;
 use crate::fsio::{self, Op};
 use crate::split::{self, Keep};
-use crate::synth::{self, Rng};
-use crate::{Db, Options, Put, SyncMode};
+use crate::server::{self, ServerConfig};
+use crate::synth::{self, Rng, SynthRequest};
+use crate::{Db, Options, Put, StoreOptions, SyncMode};
+use std::cell::Cell;
+use std::time::Duration;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -368,11 +371,26 @@ pub struct Config {
     pub sessions: u64,
     /// Stop collecting failure lines after this many.
     pub max_failures: usize,
+    /// Which workload the runs trace.
+    pub mode: Mode,
+}
+
+/// The workload a run traces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// One store, written from one thread: every change replays exactly.
+    Db,
+    /// The real server on loopback: clients putting into three projects at once, with
+    /// project deletes and vacuums among the puts. Thread timing changes the trace, so a run
+    /// does not replay; failed disks are kept instead.
+    Server,
+    /// Even runs one store, odd runs the server.
+    Both,
 }
 
 impl Default for Config {
     fn default() -> Config {
-        Config { runs: 10, seed: 1, variants: 3, threads: 4, scratch: std::env::temp_dir().join("tdb-power"), per_session: 24, sessions: 6, max_failures: 40 }
+        Config { runs: 10, seed: 1, variants: 3, threads: 4, scratch: std::env::temp_dir().join("tdb-power"), per_session: 24, sessions: 6, max_failures: 40, mode: Mode::Both }
     }
 }
 
@@ -552,13 +570,29 @@ struct Job {
 
 struct Shared {
     plan: Plan,
+    /// For a server run: what the server saved and deleted.
+    server: Option<SPlan>,
+    /// For a server run: the project each request was sent to.
+    sent: HashMap<String, usize>,
     want: HashMap<String, (u64, [u8; 32], [u8; 32])>,
     cfg_seed: u64,
 }
 
-/// Check the store on one disk; failures are added to `rep`.
-fn check(sh: &Shared, job: &Job, dir: &Path, rep: &Mutex<Report>) {
+type Fail<'a> = &'a dyn Fn(&str, String);
+
+/// A request's (body hash, response hash), if the store has it.
+fn read_req(db: &Db, id: &str) -> Result<Option<([u8; 32], [u8; 32])>, String> {
+    let Some(ri) = db.request_index(id) else { return Ok(None) };
+    let b = db.rebuild(ri).map_err(|e| e.to_string())?;
+    let resp = db.response(ri).map_err(|e| e.to_string())?.unwrap_or_default();
+    Ok(Some((sha256(&b), sha256(&resp))))
+}
+
+/// Check the store on one disk; failures are added to `rep`. True if any.
+fn check(sh: &Shared, job: &Job, dir: &Path, rep: &Mutex<Report>) -> bool {
+    let failed = Cell::new(false);
     let fail = |kind: &str, what: String| {
+        failed.set(true);
         let mut g = rep.lock().unwrap();
         match kind {
             "open" => g.open_failed += 1,
@@ -574,8 +608,16 @@ fn check(sh: &Shared, job: &Job, dir: &Path, rep: &Mutex<Report>) {
     };
     if let Err(e) = write_out(&job.files, dir) {
         fail("open", format!("writing the disk: {e}"));
-        return;
+        return true;
     }
+    match &sh.server {
+        Some(sp) => check_server(sh, sp, job, dir, rep, &fail),
+        None => check_db(sh, job, dir, rep, &fail),
+    }
+    failed.get()
+}
+
+fn check_db(sh: &Shared, job: &Job, dir: &Path, rep: &Mutex<Report>, fail: Fail) {
     let store = dir.join("store");
     let opts = Options { sync: SyncMode::Os, cache_bytes: 2 << 20, ..Options::default() };
     let db = match Db::open(&store, opts.clone()) {
@@ -586,12 +628,7 @@ fn check(sh: &Shared, job: &Job, dir: &Path, rep: &Mutex<Report>) {
     let dropped: HashSet<u64> = sh.plan.drops.iter().filter(|d| d.1 < cut).map(|d| d.2).collect();
     let in_flight: HashSet<u64> = sh.plan.drops.iter().filter(|d| d.0 < cut && d.1 >= cut).map(|d| d.2).collect();
     let mut checked = 0u64;
-    let read = |db: &Db, id: &str| -> Result<Option<([u8; 32], [u8; 32])>, String> {
-        let Some(ri) = db.request_index(id) else { return Ok(None) };
-        let b = db.rebuild(ri).map_err(|e| e.to_string())?;
-        let resp = db.response(ri).map_err(|e| e.to_string())?.unwrap_or_default();
-        Ok(Some((sha256(&b), sha256(&resp))))
-    };
+    let read = read_req;
     for (at, id) in &sh.plan.acks {
         if *at >= cut {
             break;
@@ -680,16 +717,327 @@ fn check(sh: &Shared, job: &Job, dir: &Path, rep: &Mutex<Report>) {
     }
 }
 
+// ---------------------------------------------------------------------- the server workload
+
+/// Projects the server workload writes to, `p0`..
+const PROJECTS: usize = 3;
+/// Client threads in the server workload, each with sessions of its own.
+const CLIENTS: u64 = 3;
+
+/// One keep-alive HTTP connection.
+struct Http {
+    w: std::net::TcpStream,
+    r: std::io::BufReader<std::net::TcpStream>,
+}
+
+impl Http {
+    fn new(addr: std::net::SocketAddr) -> std::io::Result<Http> {
+        let s = std::net::TcpStream::connect(addr)?;
+        s.set_read_timeout(Some(Duration::from_secs(60)))?;
+        Ok(Http { r: std::io::BufReader::new(s.try_clone()?), w: s })
+    }
+
+    fn call(&mut self, method: &str, path: &str, body: &[u8]) -> Result<(u16, Vec<u8>), String> {
+        use std::io::{BufRead, Read, Write};
+        let e = |e: std::io::Error| format!("{method} {path}: {e}");
+        let head = format!("{method} {path} HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n", body.len());
+        self.w.write_all(head.as_bytes()).map_err(e)?;
+        self.w.write_all(body).map_err(e)?;
+        let mut line = String::new();
+        self.r.read_line(&mut line).map_err(e)?;
+        let status = line.split(' ').nth(1).and_then(|s| s.parse().ok()).ok_or_else(|| format!("{method} {path}: status line {line:?}"))?;
+        let mut len = 0usize;
+        loop {
+            let mut h = String::new();
+            self.r.read_line(&mut h).map_err(e)?;
+            let h = h.trim_end();
+            if h.is_empty() {
+                break;
+            }
+            if let Some((k, v)) = h.split_once(':')
+                && k.eq_ignore_ascii_case("content-length")
+            {
+                len = v.trim().parse().map_err(|_| format!("{method} {path}: length {v:?}"))?;
+            }
+        }
+        let mut b = vec![0; len];
+        self.r.read_exact(&mut b).map_err(e)?;
+        Ok((status, b))
+    }
+}
+
+fn server_config(root: &Path, store: Options) -> ServerConfig {
+    ServerConfig {
+        root: root.to_path_buf(),
+        bind: "127.0.0.1:0".parse().unwrap(),
+        cache_bytes: 8 << 20,
+        query_threads: 1,
+        store,
+        pipeline: StoreOptions { tick: Duration::from_millis(5), prepare_threads: 1, ..StoreOptions::default() },
+        ..ServerConfig::default()
+    }
+}
+
+fn put_json(qs: &[SynthRequest]) -> Vec<u8> {
+    let one = |q: &SynthRequest| {
+        format!(
+            r#"{{"id":{},"session":{},"agent":{},"time":{},"body":{},"response":{}}}"#,
+            server::q(&q.id),
+            server::q(&q.session),
+            server::q(&q.agent),
+            server::q(&q.time),
+            String::from_utf8_lossy(&q.body),
+            String::from_utf8_lossy(&response_of(&q.id))
+        )
+    };
+    format!("[{}]", qs.iter().map(one).collect::<Vec<_>>().join(",")).into_bytes()
+}
+
+type Traced = (Vec<Op>, HashMap<String, (u64, [u8; 32], [u8; 32])>, HashMap<String, usize>);
+
+/// The traced server workload of run `run`: the trace, the expected bytes of each request,
+/// and the project each was sent to.
+fn workload_server(cfg: &Config, run: u64, root: &Path) -> Result<Traced, String> {
+    let seed = cfg.seed;
+    let base = run * 100;
+    let mut want = HashMap::new();
+    let mut clients: Vec<Vec<Vec<SynthRequest>>> = vec![Vec::new(); CLIENTS as usize];
+    for no in base..base + cfg.sessions {
+        let qs = synth::session(seed, no, cfg.per_session);
+        for q in &qs {
+            // the server keeps a body sent as JSON without the space around it
+            let body = split::blank_dropped(&q.body, &Keep::default()).unwrap_or_else(|_| q.body.clone());
+            want.insert(q.id.clone(), (no, sha256(body.trim_ascii()), sha256(&response_of(&q.id))));
+        }
+        clients[(no % CLIENTS) as usize].push(qs);
+    }
+    let sent: Mutex<HashMap<String, usize>> = Mutex::new(HashMap::new());
+    let srv_root = root.join("srv");
+    fsio::trace_start();
+    let result = (|| -> Result<(), String> {
+        let srv = server::start(server_config(&srv_root, workload_opts(run))).map_err(|e| e.to_string())?;
+        let addr = srv.addr;
+        let sent = &sent;
+        let r = std::thread::scope(|sc| {
+            let hs: Vec<_> = clients
+                .into_iter()
+                .enumerate()
+                .map(|(c, mut sessions)| {
+                    sc.spawn(move || -> Result<(), String> {
+                        let mut r = Rng::new(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (run << 8) ^ c as u64);
+                        let mut h = Http::new(addr).map_err(|e| e.to_string())?;
+                        loop {
+                            let live: Vec<usize> = (0..sessions.len()).filter(|&i| !sessions[i].is_empty()).collect();
+                            if live.is_empty() {
+                                return Ok(());
+                            }
+                            let p = r.below(PROJECTS as u64) as usize;
+                            let x = r.below(100);
+                            // a request racing a delete may find the project closed under it
+                            let raced = |st: u16, b: &[u8]| st == 409 || (st == 500 && String::from_utf8_lossy(b).contains("closed"));
+                            if c == 0 && x < 4 {
+                                let (st, b) = h.call("DELETE", &format!("/v1/p/p{p}"), b"")?;
+                                if !(matches!(st, 200 | 404) || raced(st, &b)) {
+                                    return Err(format!("deleting p{p}: {st} {}", String::from_utf8_lossy(&b)));
+                                }
+                            } else if x < 7 {
+                                let (st, b) = h.call("POST", &format!("/v1/p/p{p}/vacuum"), b"")?;
+                                if !(matches!(st, 200 | 404) || raced(st, &b)) {
+                                    return Err(format!("vacuuming p{p}: {st} {}", String::from_utf8_lossy(&b)));
+                                }
+                            } else {
+                                let mut batch = Vec::new();
+                                for _ in 0..1 + r.below(4) {
+                                    let i = *r.pick(&live);
+                                    if !sessions[i].is_empty() {
+                                        batch.push(sessions[i].remove(0));
+                                    }
+                                }
+                                sent.lock().unwrap().extend(batch.iter().map(|q| (q.id.clone(), p)));
+                                let (st, b) = h.call("POST", &format!("/v1/p/p{p}/put"), &put_json(&batch))?;
+                                if !(st == 200 || raced(st, &b)) {
+                                    return Err(format!("putting into p{p}: {st} {}", String::from_utf8_lossy(&b)));
+                                }
+                            }
+                        }
+                    })
+                })
+                .collect();
+            hs.into_iter().map(|h| h.join().unwrap()).collect::<Result<Vec<()>, String>>()
+        });
+        srv.stop(Duration::from_secs(10));
+        crate::block::wait_removed();
+        r.map(|_| ())
+    })();
+    let ops = fsio::trace_take();
+    result?;
+    Ok((ops, want, sent.into_inner().unwrap()))
+}
+
+enum SEv {
+    Saved(String),
+    DeleteStarted,
+    Deleted,
+}
+
+/// What the server did, from its notes: (trace position, project, what).
+#[derive(Default)]
+struct SPlan {
+    events: Vec<(usize, usize, SEv)>,
+}
+
+fn splan_of(ops: &[Op]) -> SPlan {
+    let mut sp = SPlan::default();
+    for (i, op) in ops.iter().enumerate() {
+        let Op::Mark(m) = op else { continue };
+        let mut w = m.split(' ');
+        let (Some(kind), Some(p)) = (w.next(), w.next().and_then(|p| p.strip_prefix('p')).and_then(|n| n.parse::<usize>().ok())) else { continue };
+        match kind {
+            "SAVED" => sp.events.extend(w.map(|id| (i, p, SEv::Saved(id.to_string())))),
+            "PDEL+" => sp.events.push((i, p, SEv::DeleteStarted)),
+            "PDEL-" => sp.events.push((i, p, SEv::Deleted)),
+            _ => {}
+        }
+    }
+    sp
+}
+
+fn check_server(sh: &Shared, sp: &SPlan, job: &Job, dir: &Path, rep: &Mutex<Report>, fail: Fail) {
+    let srv = dir.join("srv");
+    let cut = job.cut;
+    let opts = Options { sync: SyncMode::Os, cache_bytes: 2 << 20, ..Options::default() };
+    // per project: saved since its last finished delete, saved before it, and whether a
+    // delete was under way at the cut
+    let mut live: Vec<Vec<&str>> = vec![Vec::new(); PROJECTS];
+    let mut gone: Vec<HashSet<&str>> = vec![HashSet::new(); PROJECTS];
+    let mut deleting = vec![false; PROJECTS];
+    for (at, p, ev) in &sp.events {
+        if *at >= cut {
+            break;
+        }
+        match ev {
+            SEv::Saved(id) => live[*p].push(id),
+            SEv::DeleteStarted => deleting[*p] = true,
+            SEv::Deleted => {
+                let l = std::mem::take(&mut live[*p]);
+                gone[*p].extend(l);
+                deleting[*p] = false;
+            }
+        }
+    }
+    let mut checked = 0u64;
+    let mut there = vec![false; PROJECTS];
+    for p in 0..PROJECTS {
+        let pdir = srv.join(format!("p{p}"));
+        there[p] = pdir.join("MANIFEST").exists();
+        if !there[p] {
+            // a delete under way may have taken the project, all of it
+            if !live[p].is_empty() && !deleting[p] {
+                fail("lost", format!("project p{p}, with {} acknowledged requests", live[p].len()));
+            }
+            continue;
+        }
+        let db = match Db::open(&pdir, opts.clone()) {
+            Ok(db) => db,
+            Err(e) => {
+                fail("open", format!("project p{p}: {e}"));
+                continue;
+            }
+        };
+        // a project still there is all there, delete under way or not
+        for id in &live[p] {
+            checked += 1;
+            let (_, h, rh) = sh.want[*id];
+            match read_req(&db, id) {
+                Ok(None) => fail("lost", format!("acknowledged request {id} in p{p}")),
+                Ok(Some((a, b))) if a == h && b == rh => {}
+                Ok(Some(_)) => fail("wrong", format!("bytes of request {id} in p{p}")),
+                Err(e) => fail("wrong", format!("reading request {id} in p{p}: {e}")),
+            }
+        }
+        // everything it holds was sent to it after its last delete, with the right bytes
+        match db.all_requests() {
+            Ok(all) => {
+                for ri in all {
+                    let id = match db.request(ri) {
+                        Ok(q) => q.id.to_string(),
+                        Err(e) => {
+                            fail("wrong", format!("listing a request of p{p}: {e}"));
+                            continue;
+                        }
+                    };
+                    let Some(&(_, h, rh)) = sh.want.get(&id) else {
+                        fail("wrong", format!("a request never put: {id} in p{p}"));
+                        continue;
+                    };
+                    if sh.sent.get(&id) != Some(&p) {
+                        fail("wrong", format!("request {id} is in p{p}, sent to {:?}", sh.sent.get(&id)));
+                    } else if gone[p].contains(id.as_str()) {
+                        fail("resurrected", format!("request {id} of p{p}, deleted with the project"));
+                    } else if !matches!(read_req(&db, &id), Ok(Some((a, b))) if a == h && b == rh) {
+                        fail("wrong", format!("bytes of stored request {id} in p{p}"));
+                    }
+                }
+            }
+            Err(e) => fail("wrong", format!("listing the requests of p{p}: {e}")),
+        }
+    }
+    rep.lock().unwrap().acked_checked += checked;
+    if !job.after {
+        return;
+    }
+    // the server on the recovered disk: new writes, a delete, then a look at what it left
+    let fresh = synth::session(sh.cfg_seed, 1_000_000 + job.run, 4);
+    let r = (|| -> Result<(), String> {
+        let s = server::start(server_config(&srv, Options { sync: SyncMode::Os, ..workload_opts(job.run) })).map_err(|e| e.to_string())?;
+        let mut h = Http::new(s.addr).map_err(|e| e.to_string())?;
+        let (st, b) = h.call("POST", "/v1/p/p0/put", &put_json(&fresh))?;
+        let stored = b.windows(9).filter(|w| w == br#"{"stored""#).count();
+        if st != 200 || stored != fresh.len() {
+            return Err(format!("putting after recovery: {st} {}", String::from_utf8_lossy(&b)));
+        }
+        let (st, b) = h.call("DELETE", "/v1/p/p1", b"")?;
+        if !matches!(st, 200 | 404) {
+            return Err(format!("deleting after recovery: {st} {}", String::from_utf8_lossy(&b)));
+        }
+        s.stop(Duration::from_secs(10));
+        Ok(())
+    })();
+    if let Err(e) = r {
+        return fail("after", e);
+    }
+    match Db::open(srv.join("p0"), opts) {
+        Err(e) => fail("after", format!("opening p0 after new writes: {e}")),
+        Ok(db) => {
+            // (a delete under way at the cut may have taken p0: the put made it afresh)
+            let kept: &[&str] = if there[0] { &live[0] } else { &[] };
+            for id in fresh.iter().map(|q| q.id.as_str()).chain(kept.iter().copied()) {
+                if db.request_index(id).is_none() {
+                    fail("after", format!("request {id} gone from p0 after new writes"));
+                }
+            }
+        }
+    }
+    if srv.join("p1").exists() {
+        fail("after", "p1 is there after its delete".into());
+    }
+}
+
 /// Run the simulator as `cfg` says; `progress` is called after each run.
 pub fn run(cfg: &Config, progress: &mut dyn FnMut(&Report)) -> Report {
     let _ = std::fs::remove_dir_all(&cfg.scratch);
     std::fs::create_dir_all(&cfg.scratch).expect("scratch directory");
+    let kept_dir = failed_dir(cfg);
+    let _ = std::fs::remove_dir_all(&kept_dir);
     let rep = Arc::new(Mutex::new(Report::default()));
     let counter = AtomicU64::new(0);
+    let kept = AtomicU64::new(0);
     for run in 0..cfg.runs {
         let root = cfg.scratch.join(format!("run-{run}"));
         std::fs::create_dir_all(&root).expect("run directory");
-        let (ops, want) = match workload(cfg, run, &root) {
+        let server = is_server_run(cfg, run);
+        let traced = if server { workload_server(cfg, run, &root) } else { workload(cfg, run, &root).map(|(o, w)| (o, w, HashMap::new())) };
+        let (ops, want, sent) = match traced {
             Ok(x) => x,
             Err(e) => {
                 let mut g = rep.lock().unwrap();
@@ -699,12 +1047,12 @@ pub fn run(cfg: &Config, progress: &mut dyn FnMut(&Report)) -> Report {
             }
         };
         let _ = std::fs::remove_dir_all(&root);
-        let sh = Arc::new(Shared { plan: plan_of(&ops), want, cfg_seed: cfg.seed });
+        let sh = Arc::new(Shared { plan: plan_of(&ops), server: server.then(|| splan_of(&ops)), sent, want, cfg_seed: cfg.seed });
         let (tx, rx) = mpsc::sync_channel::<Job>(cfg.threads * 2);
         let rx = Arc::new(Mutex::new(rx));
         std::thread::scope(|sc| {
             for _ in 0..cfg.threads.max(1) {
-                let (rx, sh, rep, counter) = (rx.clone(), sh.clone(), rep.clone(), &counter);
+                let (rx, sh, rep, counter, kept, kept_dir) = (rx.clone(), sh.clone(), rep.clone(), &counter, &kept, &kept_dir);
                 let scratch = cfg.scratch.clone();
                 sc.spawn(move || loop {
                     let job = match rx.lock().unwrap().recv() {
@@ -713,7 +1061,15 @@ pub fn run(cfg: &Config, progress: &mut dyn FnMut(&Report)) -> Report {
                     };
                     // a fresh path for every disk: file handles are cached by path
                     let dir = scratch.join(format!("disk-{}", counter.fetch_add(1, Ordering::Relaxed)));
-                    check(&sh, &job, &dir, &rep);
+                    let failed = check(&sh, &job, &dir, &rep);
+                    // the first few failed disks are kept to look at
+                    if failed && kept.fetch_add(1, Ordering::Relaxed) < 5 {
+                        let to = kept_dir.join(format!("run{}-cut{}-disk{}", job.run, job.cut, job.seed));
+                        let _ = std::fs::create_dir_all(kept_dir);
+                        if std::fs::rename(&dir, &to).is_ok() {
+                            rep.lock().unwrap().failures.push(format!("kept a failed disk at {}", to.display()));
+                        }
+                    }
                     let _ = std::fs::remove_dir_all(&dir);
                     rep.lock().unwrap().states += 1;
                 });
@@ -762,6 +1118,7 @@ pub fn run(cfg: &Config, progress: &mut dyn FnMut(&Report)) -> Report {
                 let k = match op {
                     Op::Create(p) => format!("create {}", kind(&name(p))),
                     Op::Remove(p) => format!("remove {}", kind(&name(p))),
+                    Op::Rename(_, to) if name(to).starts_with(".deleted-") => "rename project to a tombstone".into(),
                     Op::Rename(_, to) => format!("rename to {}", name(to)),
                     Op::Mark(m) => format!("mark {}", m.split(' ').next().unwrap_or("")),
                     Op::Sync(_) => "sync".into(),
@@ -781,8 +1138,25 @@ pub fn run(cfg: &Config, progress: &mut dyn FnMut(&Report)) -> Report {
     r
 }
 
+fn is_server_run(cfg: &Config, run: u64) -> bool {
+    match cfg.mode {
+        Mode::Db => false,
+        Mode::Server => true,
+        Mode::Both => run % 2 == 1,
+    }
+}
+
+/// Where failed disks are kept: beside the scratch directory, which is emptied.
+fn failed_dir(cfg: &Config) -> PathBuf {
+    let name = cfg.scratch.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    cfg.scratch.with_file_name(format!("{name}-failed"))
+}
+
 /// Replay one disk of a run (as a failure line names it) into `out`, to look at.
 pub fn replay(cfg: &Config, run: u64, cut: usize, seed: u64, out: &Path) -> Result<(), String> {
+    if is_server_run(cfg, run) {
+        return Err(format!("run {run} traced the server, whose changes depend on thread timing: look at the disks kept in {}", failed_dir(cfg).display()));
+    }
     let root = cfg.scratch.join(format!("replay-{run}"));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;

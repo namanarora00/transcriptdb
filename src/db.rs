@@ -1159,10 +1159,11 @@ impl Db {
     pub fn open(dir: impl AsRef<Path>, opts: Options) -> Result<Db> {
         let dir = dir.as_ref().to_path_buf();
         crate::fsio::create_dir_durable(&dir, opts.sync)?;
-        let lock = fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("LOCK"))?;
+        let lock = crate::fsio::open_or_create(&dir.join("LOCK"))?;
         if unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(&lock), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             return Err(Error::BadRequest(format!("{} is open in another process", dir.display())));
         }
+        crate::block::forget_dir(&dir);
         let _ = crate::fsio::remove_if_there(&dir.join("MANIFEST.tmp"));
         let manifest = match Manifest::load(&dir)? {
             Some(m) => m,

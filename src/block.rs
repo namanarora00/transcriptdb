@@ -171,6 +171,14 @@ pub fn forget(path: &Path) {
     });
 }
 
+/// Close every cached handle on a file in `dir`. Handles are cached by path, and a store
+/// opened in a directory must not read what an earlier store there left open: files since
+/// deleted (a deleted project whose name came back) or never put in place (a flush cut
+/// short), whose names the new store hands out again.
+pub fn forget_dir(dir: &Path) {
+    with_files(|f| f.open.retain(|p, _| !p.starts_with(dir)));
+}
+
 /// Files a store replaced, deleted on a thread of their own once nothing reads them.
 ///
 /// A segment or index run a merge replaced may still be read by snapshots taken before the
