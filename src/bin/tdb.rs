@@ -9,6 +9,7 @@
 //!   tdb crash-test    --store DIR [--kills 1000] [--seed S] [--sync full|fsync|os] [--rules x]
 //!   tdb power-test    [--runs 10] [--variants 3] [--threads 4] [--seed S] [--store SCRATCH]
 //!                     [--mode both|db|server] [--replay RUN,CUT,DISK --out DIR]
+//!   tdb fault-test    [--runs 5] [--seed S] [--store SCRATCH] [--stride 1] [--sessions 6] [--per 24]
 //!   tdb growth        --store DIR [--rounds 5] [--base 300] [--wake 0.1] [--cache-mb 256] [--flush-mb 64] [--seg-mb 256] [--max-parts 4]
 //!   tdb ceiling       --store DIR [--out DIR]
 //!   tdb screen        --store DIR [--repeat 5]
@@ -1349,6 +1350,46 @@ fn pct_encode(s: &str) -> String {
 
 // ---------------------------------------------------------------------- power-loss test
 
+/// `tdb fault-test`: run seeded workloads with an I/O error or a full disk at each change
+/// they make, and check the store opened afterwards (see `faults.rs`).
+fn fault_test(a: &Args) {
+    use transcriptdb::faults;
+    let cfg = faults::Config {
+        runs: a.num("runs", 5),
+        seed: a.num("seed", 1),
+        scratch: a.get("store").map(PathBuf::from).unwrap_or_else(|| std::env::temp_dir().join("tdb-faults")),
+        sessions: a.num("sessions", 6),
+        per_session: a.num("per", 24) as usize,
+        stride: a.num("stride", 1),
+        max_failures: 40,
+    };
+    let t = std::time::Instant::now();
+    let rep = faults::run(&cfg, &mut |r| {
+        eprintln!("  {} runs, {} changes, {} cases, {} faults returned, {} errors seen, {} acknowledged reads checked, {} bad, {:.0}s", r.runs, r.points, r.cases, r.failed.values().sum::<u64>(), r.errors, r.acked_checked, r.bad(), t.elapsed().as_secs_f64());
+    });
+    println!(
+        "faults: {} cases over {} changes of {} runs; panics {}, failed to open {}, acknowledged lost {}, wrong bytes {}, deleted back {}, rules lost {}, writes after failed {}; {:.0}s",
+        rep.cases,
+        rep.points,
+        rep.runs,
+        rep.panics,
+        rep.open_failed,
+        rep.lost,
+        rep.wrong,
+        rep.resurrected,
+        rep.rules_lost,
+        rep.after_failed,
+        t.elapsed().as_secs_f64()
+    );
+    println!("  failed: {}", rep.failed.iter().map(|(k, v)| format!("{k} {v}")).collect::<Vec<_>>().join(", "));
+    for f in &rep.failures {
+        println!("  {f}");
+    }
+    if rep.bad() > 0 {
+        std::process::exit(1);
+    }
+}
+
 /// `tdb power-test`: trace seeded workloads, cut the power at every point of each trace on
 /// several simulated disks, and check the store on each (see `powerloss.rs`). `--mode`
 /// picks the workload: one store, the real server with clients and project deletes, or both
@@ -1829,6 +1870,7 @@ fn main() {
         "crash-child" => crash_child(&a),
         "crash-test" => crash_test(&a),
         "power-test" => power_test(&a),
+        "fault-test" => fault_test(&a),
         "growth" => growth(&a),
         "probe" => probe(&a),
         "ceiling" => ceiling(&a),

@@ -14,6 +14,7 @@ pub mod check;
 pub mod claude;
 pub mod codec;
 pub mod db;
+pub mod faults;
 pub mod fsio;
 #[cfg(feature = "duckdb")]
 pub mod duck;

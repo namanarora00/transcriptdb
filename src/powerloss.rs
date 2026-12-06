@@ -429,7 +429,7 @@ struct Plan {
     rules: Vec<(usize, String)>,
 }
 
-fn workload_opts(run: u64) -> Options {
+pub(crate) fn workload_opts(run: u64) -> Options {
     // as the kill test's child: small flushes, merges into small segments, sessions going
     // cold after one idle flush, tiny caches; flushes and merges on their own threads or
     // on the spot by run
@@ -452,7 +452,7 @@ fn workload_opts(run: u64) -> Options {
     }
 }
 
-fn response_of(id: &str) -> Vec<u8> {
+pub(crate) fn response_of(id: &str) -> Vec<u8> {
     format!(r#"{{"id":"resp_{id}","content":[{{"type":"text","text":"reply to {id}"}}]}}"#).into_bytes()
 }
 
@@ -581,7 +581,7 @@ struct Shared {
 type Fail<'a> = &'a dyn Fn(&str, String);
 
 /// A request's (body hash, response hash), if the store has it.
-fn read_req(db: &Db, id: &str) -> Result<Option<([u8; 32], [u8; 32])>, String> {
+pub(crate) fn read_req(db: &Db, id: &str) -> Result<Option<([u8; 32], [u8; 32])>, String> {
     let Some(ri) = db.request_index(id) else { return Ok(None) };
     let b = db.rebuild(ri).map_err(|e| e.to_string())?;
     let resp = db.response(ri).map_err(|e| e.to_string())?.unwrap_or_default();

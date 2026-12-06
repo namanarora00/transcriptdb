@@ -349,6 +349,13 @@ fn writer(mut db: Db, rx: Receiver<Job>, sh: Arc<Shared>, so: StoreOptions) {
         match queued.pop_front() {
             Some(Job::Exec(f)) => {
                 f(&mut db);
+                // a change that failed part way leaves the store taking no writes
+                if let Some(why) = db.broken() {
+                    let mut p = sh.poisoned.lock().unwrap();
+                    if p.is_none() {
+                        *p = Some(why.to_string());
+                    }
+                }
                 sh.version.fetch_add(1, Ordering::AcqRel);
                 if readers_about(&sh) {
                     publish_now(&mut db, &sh);
@@ -401,6 +408,11 @@ fn run_group(db: &mut Db, sh: &Shared, group: Vec<(Vec<(Request, Prepared)>, Rep
         && let Err(e) = db.commit()
     {
         fatal = Some(format!("making a group durable failed: {e}"));
+    }
+    if fatal.is_none()
+        && let Some(why) = db.broken()
+    {
+        fatal = Some(why.to_string());
     }
     if let Some(why) = &fatal {
         if poisoned.is_none() {

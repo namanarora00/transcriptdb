@@ -1,11 +1,13 @@
-//! The file layer's trace and faults, and a small power-loss run. These turn on hooks that
-//! hold for the whole process, so they run one at a time, in a test binary of their own.
+//! The file layer's trace and faults, a small power-loss run, and a small fault run. These
+//! turn on hooks that hold for the whole process, so they run one at a time, in a test
+//! binary of their own.
 
 use std::fs;
 use std::io::Write;
 use std::sync::Mutex;
 use transcriptdb::fsio::{self, FaultKind, FaultPlan, Op};
-use transcriptdb::powerloss;
+use transcriptdb::synth::{self, SynthRequest};
+use transcriptdb::{faults, powerloss, Db, Options, Put, Request, Store, StoreOptions, SyncMode};
 
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
@@ -44,7 +46,7 @@ fn file_layer_traces_and_fails() {
     assert_eq!(fs::read(dir.join("b")).unwrap(), b"hello");
 
     // the second write fails with disk full, and every write after it
-    fsio::fail(FaultPlan { at: 1, kind: FaultKind::Full, sticky: true, only: Some("write") });
+    fsio::fail(FaultPlan { at: 1, kind: FaultKind::Full, sticky: true, only: Some("write"), lose: false });
     let mut g = fsio::create(&dir.join("c")).unwrap();
     g.write_all(b"x").unwrap();
     let e = g.write_all(b"y").unwrap_err();
@@ -77,5 +79,78 @@ fn small_power_test_passes() {
     assert!(rep.states > 100, "{rep:?}");
     // the cuts must reach flushes, not only log appends
     assert!(rep.coverage.get("create seg").copied().unwrap_or(0) > 0, "{rep:?}");
+    assert_eq!(rep.bad(), 0, "{:#?}", rep.failures);
+}
+
+fn put(db: &mut Db, q: &SynthRequest) -> transcriptdb::codec::Result<()> {
+    db.put(&Put { session: &q.session, agent: &q.agent, id: &q.id, time: &q.time, meta: b"", body: &q.body, response: b"" }).map(|_| ())
+}
+
+fn first_sync_fails() {
+    fsio::fail(FaultPlan { at: 0, kind: FaultKind::Io, sticky: false, only: Some("sync"), lose: true });
+}
+
+#[test]
+fn a_failed_sync_stops_writes_until_the_store_is_opened_again() {
+    let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = std::env::temp_dir().join(format!("tdb-failed-sync-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let qs = synth::session(3, 1, 4);
+    let opts = Options { sync: SyncMode::Fsync, ..Options::default() };
+    let mut db = Db::open(&dir, opts.clone()).unwrap();
+    put(&mut db, &qs[0]).unwrap();
+    db.commit().unwrap();
+    first_sync_fails();
+    put(&mut db, &qs[1]).unwrap();
+    assert!(db.commit().is_err());
+    fsio::fail_clear();
+    // the disk works again, but what the failed sync held may be gone: no more writes
+    assert!(put(&mut db, &qs[2]).is_err());
+    assert!(db.commit().is_err());
+    assert!(db.broken().is_some());
+    // reads go on
+    assert!(db.request_index(&qs[0].id).is_some());
+    drop(db);
+    let mut db = Db::open(&dir, opts).unwrap();
+    assert!(db.request_index(&qs[0].id).is_some());
+    put(&mut db, &qs[3]).unwrap();
+    db.commit().unwrap();
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_failed_sync_poisons_the_server_store() {
+    let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = std::env::temp_dir().join(format!("tdb-failed-sync-store-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let req = |q: &SynthRequest| Request { session: q.session.clone(), agent: q.agent.clone(), id: q.id.clone(), time: q.time.clone(), meta: Vec::new(), body: q.body.clone(), response: Vec::new() };
+    let qs = synth::session(4, 1, 3);
+    let store = Store::open(&dir, Options { sync: SyncMode::Fsync, ..Options::default() }, StoreOptions::default()).unwrap();
+    assert!(store.put(vec![req(&qs[0])])[0].is_ok());
+    first_sync_fails();
+    assert!(store.put(vec![req(&qs[1])])[0].is_err());
+    fsio::fail_clear();
+    assert!(store.put(vec![req(&qs[2])])[0].is_err());
+    assert!(store.poisoned().is_some());
+    store.close();
+    drop(store);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn small_fault_test_passes() {
+    let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let cfg = faults::Config {
+        runs: 1,
+        stride: 4,
+        sessions: 4,
+        per_session: 16,
+        scratch: std::env::temp_dir().join(format!("tdb-faults-unit-{}", std::process::id())),
+        ..faults::Config::default()
+    };
+    let rep = faults::run(&cfg, &mut |_| {});
+    assert!(rep.cases > 30, "{rep:?}");
+    assert!(rep.failed.contains_key("sync") && rep.failed.contains_key("write"), "{rep:?}");
     assert_eq!(rep.bad(), 0, "{:#?}", rep.failures);
 }

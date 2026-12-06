@@ -11,7 +11,8 @@
 //!   while tracing: what is durable is the simulator's to decide. [`mark`] adds a note
 //!   (an acknowledgement, a delete) at its place among the changes.
 //! - **Faults** ([`fail`]): from the Nth change on, changes fail with an I/O error or "disk
-//!   full" instead of happening; see [`FaultPlan`].
+//!   full" instead of happening; see [`FaultPlan`]. Syncs are not done while faults are
+//!   on either (no power is cut: only the answers matter).
 //!
 //! While either is on, changes run one at a time under one lock, so the trace's order is
 //! the order they happened in.
@@ -51,13 +52,17 @@ pub enum FaultKind {
 /// Changes from number `at` on (counting from 0 at [`fail`]) fail with `kind`: only that
 /// one when `sticky` is false, every later one too when true (a disk that stays full).
 /// With `only` set, just changes of that kind count and fail (`"write"`, `"sync"`,
-/// `"syncdir"`, `"rename"`, `"remove"`, `"create"`, `"setlen"`, `"mkdir"`).
+/// `"syncdir"`, `"rename"`, `"remove"`, `"create"`, `"setlen"`, `"mkdir"`). With `lose`,
+/// a file sync that fails also loses what it was to make durable: the bytes written since
+/// the file's last good sync turn to zeros, as Linux may do after a writeback error (it
+/// marks the pages clean, and a later sync that succeeds does not bring them back).
 #[derive(Debug, Clone)]
 pub struct FaultPlan {
     pub at: u64,
     pub kind: FaultKind,
     pub sticky: bool,
     pub only: Option<&'static str>,
+    pub lose: bool,
 }
 
 struct State {
@@ -65,12 +70,17 @@ struct State {
     fault: Option<FaultPlan>,
     /// Changes counted since the fault plan was set.
     count: u64,
-    /// Faults returned so far.
-    failed: u64,
+    /// Faults returned so far, by kind of change.
+    failed: Vec<&'static str>,
 }
 
 static ON: AtomicBool = AtomicBool::new(false);
-static STATE: Mutex<State> = Mutex::new(State { trace: None, fault: None, count: 0, failed: 0 });
+static STATE: Mutex<State> = Mutex::new(State { trace: None, fault: None, count: 0, failed: Vec::new() });
+
+thread_local! {
+    /// Set when this thread's last change failed by plan.
+    static INJECTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 fn refresh(s: &State) {
     ON.store(s.trace.is_some() || s.fault.is_some(), Ordering::SeqCst);
@@ -111,7 +121,7 @@ pub fn fail(plan: FaultPlan) {
     let mut s = STATE.lock().unwrap();
     s.fault = Some(plan);
     s.count = 0;
-    s.failed = 0;
+    s.failed.clear();
     refresh(&s);
 }
 
@@ -119,9 +129,14 @@ pub fn fail(plan: FaultPlan) {
 pub fn fail_clear() -> (u64, u64) {
     let mut s = STATE.lock().unwrap();
     s.fault = None;
-    let r = (s.count, s.failed);
+    let r = (s.count, s.failed.len() as u64);
     refresh(&s);
     r
+}
+
+/// The kinds of the changes failed so far by the current plan, in order.
+pub fn failed_kinds() -> Vec<&'static str> {
+    STATE.lock().unwrap().failed.clone()
 }
 
 /// Run change `act` of kind `kind`: counted and maybe failed, then recorded as `rec` gives
@@ -137,15 +152,16 @@ fn run<T>(kind: &'static str, act: impl FnOnce(bool) -> io::Result<T>, rec: impl
         let n = s.count;
         s.count += 1;
         if n == p.at || (p.sticky && n > p.at) {
-            s.failed += 1;
+            s.failed.push(kind);
+            INJECTED.set(p.lose);
             return Err(match p.kind {
                 FaultKind::Io => io::Error::from_raw_os_error(libc::EIO),
                 FaultKind::Full => io::Error::from_raw_os_error(libc::ENOSPC),
             });
         }
     }
-    let tracing = s.trace.is_some();
-    let r = act(tracing)?;
+    let skip_sync = s.trace.is_some() || s.fault.is_some();
+    let r = act(skip_sync)?;
     if let Some(t) = &mut s.trace
         && let Some(op) = rec(&r)
     {
@@ -162,6 +178,8 @@ pub struct WFile {
     path: PathBuf,
     /// Where the next write lands: files are written front to back or appended to.
     pos: u64,
+    /// `pos` at the last sync that worked (for [`FaultPlan::lose`]).
+    synced: std::sync::atomic::AtomicU64,
 }
 
 impl WFile {
@@ -187,6 +205,7 @@ impl WFile {
         let (f, path) = (&self.f, &self.path);
         run("setlen", |_| f.set_len(len), |_| Some(Op::SetLen { path: path.clone(), len }))?;
         self.pos = self.pos.min(len);
+        self.synced.fetch_min(len, Ordering::Relaxed);
         Ok(())
     }
 
@@ -197,7 +216,22 @@ impl WFile {
             return Ok(());
         }
         let (f, path) = (&self.f, &self.path);
-        run("sync", |tracing| if tracing { Ok(()) } else { sync_handle(f, mode) }, |_| Some(Op::Sync(path.clone())))
+        INJECTED.set(false);
+        match run("sync", |skip| if skip { Ok(()) } else { sync_handle(f, mode) }, |_| Some(Op::Sync(path.clone()))) {
+            Ok(()) => {
+                self.synced.store(self.pos, Ordering::Relaxed);
+                Ok(())
+            }
+            Err(e) => {
+                let synced = self.synced.load(Ordering::Relaxed);
+                if INJECTED.take() && self.pos > synced {
+                    use std::os::unix::fs::FileExt;
+                    let lost = vec![0u8; (self.pos - synced) as usize];
+                    OpenOptions::new().write(true).open(&self.path)?.write_all_at(&lost, synced)?;
+                }
+                Err(e)
+            }
+        }
     }
 }
 
@@ -231,13 +265,13 @@ fn sync_handle(f: &File, mode: crate::SyncMode) -> io::Result<()> {
 /// Create `path` for writing, cutting it to nothing if it exists.
 pub fn create(path: &Path) -> io::Result<WFile> {
     let f = run("create", |_| OpenOptions::new().write(true).create(true).truncate(true).open(path), |_| Some(Op::Create(path.to_path_buf())))?;
-    Ok(WFile { f, path: path.to_path_buf(), pos: 0 })
+    Ok(WFile { f, path: path.to_path_buf(), pos: 0, synced: Default::default() })
 }
 
 /// Create `path` for writing; an error if it exists.
 pub fn create_new(path: &Path) -> io::Result<WFile> {
     let f = run("create", |_| OpenOptions::new().write(true).create_new(true).open(path), |_| Some(Op::Create(path.to_path_buf())))?;
-    Ok(WFile { f, path: path.to_path_buf(), pos: 0 })
+    Ok(WFile { f, path: path.to_path_buf(), pos: 0, synced: Default::default() })
 }
 
 /// Open `path` for writing, creating it empty if it is not there (it is never cut back).
@@ -252,14 +286,14 @@ pub fn open_or_create(path: &Path) -> io::Result<File> {
 pub fn open_append(path: &Path) -> io::Result<WFile> {
     let f = OpenOptions::new().append(true).open(path)?;
     let pos = f.metadata()?.len();
-    Ok(WFile { f, path: path.to_path_buf(), pos })
+    Ok(WFile { f, path: path.to_path_buf(), pos, synced: pos.into() })
 }
 
 /// Open an existing file to read it and change its length.
 pub fn open_rw(path: &Path) -> io::Result<WFile> {
     let f = OpenOptions::new().read(true).write(true).open(path)?;
     let pos = f.metadata()?.len();
-    Ok(WFile { f, path: path.to_path_buf(), pos })
+    Ok(WFile { f, path: path.to_path_buf(), pos, synced: pos.into() })
 }
 
 /// Make the entries of directory `dir` durable (files created, renamed or removed in it).
@@ -267,7 +301,7 @@ pub fn sync_dir(dir: &Path, mode: crate::SyncMode) -> io::Result<()> {
     if mode == crate::SyncMode::Os {
         return Ok(());
     }
-    run("syncdir", |tracing| if tracing { Ok(()) } else { sync_handle(&File::open(dir)?, mode) }, |_| Some(Op::SyncDir(dir.to_path_buf())))
+    run("syncdir", |skip| if skip { Ok(()) } else { sync_handle(&File::open(dir)?, mode) }, |_| Some(Op::SyncDir(dir.to_path_buf())))
 }
 
 /// Rename `from` to `to`, replacing `to` if it exists (atomically: both in one directory).

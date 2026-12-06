@@ -918,6 +918,12 @@ pub struct Db {
     flushes: u64,
     /// Tool results whose call could not be found on their path.
     orphan_results: usize,
+    /// Why the store takes no more writes, if it does not: a write path hit an I/O error.
+    /// What it was writing may be half on disk, and after a failed sync the system may have
+    /// dropped data it was asked to keep (Linux marks the pages clean): carrying on could
+    /// acknowledge writes that sit after a hole in the log. Opening the store again recovers
+    /// from what is on disk.
+    broken: Option<String>,
     pub recovery: RecoveryReport,
     pub merge_stats: MergeStats,
 }
@@ -1089,6 +1095,7 @@ impl Db {
             sd: StepDicts::default(),
             flushes: 0,
             orphan_results: 0,
+            broken: None,
             recovery: RecoveryReport::default(),
             merge_stats: MergeStats::default(),
             opts,
@@ -1154,6 +1161,25 @@ impl Db {
     /// The log sequence number of the last request put (each put is one).
     pub fn seq(&self) -> u64 {
         self.seq
+    }
+
+    /// Why the store takes no more writes, if it does not (see [`Db::guarded`]).
+    pub fn broken(&self) -> Option<&str> {
+        self.broken.as_deref()
+    }
+
+    /// Run a call that changes the store. Once one fails with an I/O error (or finds a
+    /// damaged file), every later one is refused until the store is opened again: reads go
+    /// on.
+    fn guarded<T>(&mut self, f: impl FnOnce(&mut Db) -> Result<T>) -> Result<T> {
+        if let Some(why) = &self.broken {
+            return Err(Error::Io(std::io::Error::other(format!("the store takes no writes since an error ({why}): open it again"))));
+        }
+        let r = f(self);
+        if let Err(e @ (Error::Io(_) | Error::Corrupt(_))) = &r {
+            self.broken = Some(e.to_string());
+        }
+        r
     }
 
     pub fn open(dir: impl AsRef<Path>, opts: Options) -> Result<Db> {
@@ -1292,12 +1318,20 @@ impl Db {
     /// now on carry its values; older steps get them when their sessions are read, and
     /// keep them once a merge has rewritten them.
     pub fn define_rule(&mut self, def: &str) -> Result<()> {
+        self.guarded(|db| db.define_rule_unguarded(def))
+    }
+
+    fn define_rule_unguarded(&mut self, def: &str) -> Result<()> {
         let rs = self.rules.with(def).map_err(|e| Error::BadRequest(e.to_string()))?;
         self.set_rules(rs)
     }
 
     /// Remove a column rule. Its stored values are no longer read, and go at the next merge.
     pub fn drop_rule(&mut self, name: &str) -> Result<()> {
+        self.guarded(|db| db.drop_rule_unguarded(name))
+    }
+
+    fn drop_rule_unguarded(&mut self, name: &str) -> Result<()> {
         let rs = self.rules.without(name).map_err(|e| Error::BadRequest(e.to_string()))?;
         self.set_rules(rs)
     }
@@ -2104,6 +2138,10 @@ impl Db {
 
     /// Add one request. It is visible to reads at once and durable after [`Db::commit`].
     pub fn put(&mut self, p: &Put) -> Result<PutOutcome> {
+        self.guarded(|db| db.put_unguarded(p))
+    }
+
+    fn put_unguarded(&mut self, p: &Put) -> Result<PutOutcome> {
         if let Some(r) = self.find_request(p.id)? {
             return Ok(PutOutcome::Duplicate(r));
         }
@@ -2114,6 +2152,10 @@ impl Db {
     /// [`Db::put`] for a body already split and hashed by [`Prepared::new`], maybe on
     /// another thread: what is left is quick and reads nothing from the body again.
     pub fn put_prepared(&mut self, p: &Put, pr: Prepared) -> Result<PutOutcome> {
+        self.guarded(|db| db.put_prepared_unguarded(p, pr))
+    }
+
+    fn put_prepared_unguarded(&mut self, p: &Put, pr: Prepared) -> Result<PutOutcome> {
         if let Some(r) = self.find_request(p.id)? {
             return Ok(PutOutcome::Duplicate(r));
         }
@@ -2482,6 +2524,10 @@ impl Db {
 
     /// Make every `put` so far durable. After this returns they count as saved.
     pub fn commit(&mut self) -> Result<()> {
+        self.guarded(|db| db.commit_unguarded())
+    }
+
+    fn commit_unguarded(&mut self) -> Result<()> {
         self.wal.as_mut().ok_or_else(|| bad("a view takes no writes"))?.commit()?;
         if !self.opts.background_flush {
             if self.pending_bytes() >= self.opts.flush_bytes {
@@ -2513,6 +2559,10 @@ impl Db {
     }
 
     pub fn put_batch(&mut self, reqs: &[Put]) -> Result<Vec<PutOutcome>> {
+        self.guarded(|db| db.put_batch_unguarded(reqs))
+    }
+
+    fn put_batch_unguarded(&mut self, reqs: &[Put]) -> Result<Vec<PutOutcome>> {
         let mut out = Vec::with_capacity(reqs.len());
         for r in reqs {
             out.push(self.put(r)?);
@@ -2577,6 +2627,10 @@ impl Db {
     /// to a blob file) and trim the log. A flush already at work on its own thread is
     /// waited for and put in place first; when this returns, nothing is left in memory.
     pub fn flush(&mut self) -> Result<()> {
+        self.guarded(|db| db.flush_unguarded())
+    }
+
+    fn flush_unguarded(&mut self) -> Result<()> {
         self.wal.as_mut().ok_or_else(|| bad("a view takes no writes"))?.commit()?;
         if let Some(b) = self.flush_done(true)? {
             self.flush_install(b)?;
@@ -2996,6 +3050,10 @@ impl Db {
     /// start the next merge if one is due): what a write would do, for a store taking none.
     /// Whether the store's files changed.
     pub fn maintain(&mut self) -> Result<bool> {
+        self.guarded(|db| db.maintain_unguarded())
+    }
+
+    fn maintain_unguarded(&mut self) -> Result<bool> {
         let before = self.manifest.generation;
         if let Some(b) = self.flush_done(false)? {
             self.flush_install(b)?;
@@ -3053,6 +3111,10 @@ impl Db {
     /// Their bytes stay in their segments, counted as dead there, until merges rewrite those
     /// segments (once half of one is dead) or [`Db::vacuum`] removes every trace.
     pub fn drop_sessions(&mut self, sessions: &[u32]) -> Result<DropReport> {
+        self.guarded(|db| db.drop_sessions_unguarded(sessions))
+    }
+
+    fn drop_sessions_unguarded(&mut self, sessions: &[u32]) -> Result<DropReport> {
         if self.wal.is_none() {
             return Err(bad("a view takes no writes"));
         }
@@ -3095,6 +3157,10 @@ impl Db {
 
     /// Delete the session with this key, if there is one.
     pub fn drop_session_key(&mut self, session: &str, agent: &str) -> Result<DropReport> {
+        self.guarded(|db| db.drop_session_key_unguarded(session, agent))
+    }
+
+    fn drop_session_key_unguarded(&mut self, session: &str, agent: &str) -> Result<DropReport> {
         match self.session_index(session, agent)? {
             Some(s) => self.drop_sessions(&[s]),
             None => Ok(DropReport::default()),
@@ -3106,6 +3172,10 @@ impl Db {
     /// new). A session with any newer request keeps all of its requests until they are all
     /// older: a session's requests share their messages, so it goes as a whole.
     pub fn drop_before(&mut self, cutoff_ms: i64) -> Result<DropReport> {
+        self.guarded(|db| db.drop_before_unguarded(cutoff_ms))
+    }
+
+    fn drop_before_unguarded(&mut self, cutoff_ms: i64) -> Result<DropReport> {
         // the newest a session's requests can be, by the segments holding its parts; and
         // the sessions with a part where something is older than the cutoff
         let mut newest: HashMap<u32, i64> = HashMap::new();
@@ -3151,6 +3221,10 @@ impl Db {
     ///
     /// Reads and rewrites the whole store, on this thread.
     pub fn vacuum(&mut self) -> Result<VacuumReport> {
+        self.guarded(|db| db.vacuum_unguarded())
+    }
+
+    fn vacuum_unguarded(&mut self) -> Result<VacuumReport> {
         let t0 = std::time::Instant::now();
         if self.wal.is_none() {
             return Err(bad("a view takes no writes"));
@@ -3326,6 +3400,10 @@ impl Db {
 
     /// Flush, then wait until no merge is at work and none is due.
     pub fn settle(&mut self) -> Result<()> {
+        self.guarded(|db| db.settle_unguarded())
+    }
+
+    fn settle_unguarded(&mut self) -> Result<()> {
         self.flush()?;
         while let Some(b) = self.merge_done(true)? {
             self.merge_install(b)?;
@@ -3657,6 +3735,10 @@ impl Db {
 
     /// Flush, then merge every segment into level 1: each session stored whole, main line first.
     pub fn compact(&mut self) -> Result<()> {
+        self.guarded(|db| db.compact_unguarded())
+    }
+
+    fn compact_unguarded(&mut self) -> Result<()> {
         self.settle()?;
         let all: BTreeSet<u32> = self.segs.keys().copied().collect();
         self.merge(all, false, true)
