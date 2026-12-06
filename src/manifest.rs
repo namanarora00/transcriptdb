@@ -7,8 +7,9 @@
 //! one, never half of either.
 
 use crate::codec::{corrupt, Dec, Enc, Result};
+use crate::fsio;
 use crate::wal::{sync_dir, sync_file, SyncMode};
-use std::fs::{self, File};
+use std::fs;
 use std::io::Write;
 use std::path::Path;
 
@@ -188,11 +189,11 @@ impl Manifest {
         e.raw(&crc.to_le_bytes());
         let tmp = dir.join("MANIFEST.tmp");
         {
-            let mut f = File::create(&tmp)?;
+            let mut f = fsio::create(&tmp)?;
             f.write_all(&e.buf)?;
             sync_file(&f, mode)?;
         }
-        fs::rename(&tmp, dir.join("MANIFEST"))?;
+        fsio::rename(&tmp, &dir.join("MANIFEST"))?;
         sync_dir(dir, mode)
     }
 }

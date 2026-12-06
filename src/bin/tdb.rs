@@ -7,6 +7,8 @@
 //!   tdb compact       --store DIR
 //!   tdb bench         --store DIR [--n 300] [--seed S]
 //!   tdb crash-test    --store DIR [--kills 1000] [--seed S] [--sync full|fsync|os] [--rules x]
+//!   tdb power-test    [--runs 10] [--variants 3] [--threads 4] [--seed S] [--store SCRATCH]
+//!                     [--replay RUN,CUT,DISK --out DIR]
 //!   tdb growth        --store DIR [--rounds 5] [--base 300] [--wake 0.1] [--cache-mb 256] [--flush-mb 64] [--seg-mb 256] [--max-parts 4]
 //!   tdb ceiling       --store DIR [--out DIR]
 //!   tdb screen        --store DIR [--repeat 5]
@@ -1345,6 +1347,53 @@ fn pct_encode(s: &str) -> String {
     s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
 
+// ---------------------------------------------------------------------- power-loss test
+
+/// `tdb power-test`: trace seeded workloads, cut the power at every point of each trace on
+/// several simulated disks, and check the store on each (see `powerloss.rs`). With
+/// `--replay RUN,CUT,DISK --out DIR`, write that one disk to DIR to look at.
+fn power_test(a: &Args) {
+    use transcriptdb::powerloss;
+    let cfg = powerloss::Config {
+        runs: a.num("runs", 10),
+        variants: a.num("variants", 3),
+        threads: a.num("threads", 4) as usize,
+        seed: a.num("seed", 1),
+        scratch: a.get("store").map(PathBuf::from).unwrap_or_else(|| std::env::temp_dir().join("tdb-power")),
+        sessions: a.num("sessions", 6),
+        per_session: a.num("per", 24) as usize,
+        max_failures: 40,
+    };
+    if let Some(r) = a.get("replay") {
+        let v: Vec<u64> = r.split(',').map(|x| x.trim().parse().expect("--replay RUN,CUT,DISK")).collect();
+        let out = PathBuf::from(a.get("out").expect("--out DIR"));
+        let _ = std::fs::remove_dir_all(&out);
+        match powerloss::replay(&cfg, v[0], v[1] as usize, v[2], &out) {
+            Ok(()) => println!("disk written to {}", out.display()),
+            Err(e) => {
+                eprintln!("replay: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    let t0 = Instant::now();
+    let rep = powerloss::run(&cfg, &mut |r| {
+        println!("  {} runs, {} changes traced, {} disks checked, {} acknowledged reads checked, {} bad, {:.0}s", r.runs, r.ops, r.states, r.acked_checked, r.bad(), t0.elapsed().as_secs_f64());
+    });
+    println!(
+        "power loss: {} disks from {} runs ({} changes); failed to open {}, acknowledged lost {}, wrong bytes {}, deleted back {}, rules lost {}, writes after recovery failed {}; {:.0}s",
+        rep.states, rep.runs, rep.ops, rep.open_failed, rep.lost, rep.wrong, rep.resurrected, rep.rules_lost, rep.after_failed, t0.elapsed().as_secs_f64()
+    );
+    println!("  covered: {}", rep.coverage.iter().map(|(k, v)| format!("{k} {v}")).collect::<Vec<_>>().join(", "));
+    for f in &rep.failures {
+        println!("  {f}");
+    }
+    if rep.bad() > 0 {
+        std::process::exit(1);
+    }
+}
+
 // ---------------------------------------------------------------------- crash test
 
 const CRASH_SESSIONS: u64 = 6;
@@ -1768,6 +1817,7 @@ fn main() {
         "bench" => bench(&a),
         "crash-child" => crash_child(&a),
         "crash-test" => crash_test(&a),
+        "power-test" => power_test(&a),
         "growth" => growth(&a),
         "probe" => probe(&a),
         "ceiling" => ceiling(&a),

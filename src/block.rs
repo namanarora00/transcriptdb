@@ -194,7 +194,7 @@ pub fn remove_later(path: PathBuf) {
         let (tx, rx) = std::sync::mpsc::channel::<PathBuf>();
         let _ = std::thread::Builder::new().name("tdb-remove".into()).spawn(move || {
             for p in rx {
-                let _ = std::fs::remove_file(&p);
+                let _ = crate::fsio::remove_file(&p);
                 let mut n = PENDING.0.lock().unwrap();
                 *n -= 1;
                 if *n == 0 {
@@ -206,7 +206,7 @@ pub fn remove_later(path: PathBuf) {
     });
     if let Err(e) = d.tx.send(path) {
         // the thread is gone: delete here
-        let _ = std::fs::remove_file(e.0);
+        let _ = crate::fsio::remove_file(&e.0);
         *PENDING.0.lock().unwrap() -= 1;
     }
 }

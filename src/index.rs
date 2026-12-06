@@ -20,10 +20,10 @@
 use crate::block::{file, handle, read_catalog, write_catalog};
 use crate::bloom::Bloom;
 use crate::codec::{corrupt, Dec, Enc, Result};
+use crate::fsio::{self, WFile};
 use crate::wal::{sync_file, SyncMode};
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
-use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
@@ -260,7 +260,7 @@ impl RunCat {
 
 /// Writes one run: keys in ascending order, then the piece table, then the opaque table.
 pub struct RunWriter {
-    f: BufWriter<File>,
+    f: BufWriter<WFile>,
     pos: u64,
     cat: RunCat,
     page: Vec<(u8, u128, u64)>,
@@ -274,7 +274,7 @@ pub struct RunWriter {
 
 impl RunWriter {
     pub fn create(dir: &Path, num: u32, plo: u32, olo: u64) -> Result<RunWriter> {
-        let f = OpenOptions::new().write(true).create(true).truncate(true).open(idx_path(dir, num))?;
+        let f = fsio::create(&idx_path(dir, num))?;
         let mut f = BufWriter::with_capacity(1 << 20, f);
         f.write_all(MAGIC)?;
         let cat = RunCat { keys_off: 8, plo, olo, ..RunCat::default() };

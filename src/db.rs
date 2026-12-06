@@ -1045,7 +1045,7 @@ impl Drop for Db {
                 for n in b.outputs {
                     let p = seg_path(&self.dir, n);
                     crate::block::forget(&p);
-                    let _ = fs::remove_file(p);
+                    let _ = crate::fsio::remove_file(&p);
                 }
             }
         }
@@ -1158,12 +1158,12 @@ impl Db {
 
     pub fn open(dir: impl AsRef<Path>, opts: Options) -> Result<Db> {
         let dir = dir.as_ref().to_path_buf();
-        fs::create_dir_all(&dir)?;
+        crate::fsio::create_dir_durable(&dir, opts.sync)?;
         let lock = fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("LOCK"))?;
         if unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(&lock), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             return Err(Error::BadRequest(format!("{} is open in another process", dir.display())));
         }
-        let _ = fs::remove_file(dir.join("MANIFEST.tmp"));
+        let _ = crate::fsio::remove_if_there(&dir.join("MANIFEST.tmp"));
         let manifest = match Manifest::load(&dir)? {
             Some(m) => m,
             None => {
@@ -1179,10 +1179,7 @@ impl Db {
             let name = e?.file_name().to_string_lossy().into_owned();
             let file = parse_num(&name, "seg-", ".tdb").or_else(|| parse_num(&name, "idx-", ".tdb")).or_else(|| parse_num(&name, "blob-", ".dat"));
             // (a file this process doomed may be deleted by its deleter thread meanwhile)
-            let remove = |p: PathBuf| match fs::remove_file(p) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-                _ => Ok(()),
-            };
+            let remove = |p: PathBuf| crate::fsio::remove_if_there(&p);
             if let Some(n) = file {
                 if !live.contains(&(n as u32)) {
                     remove(dir.join(&name))?;
@@ -1207,7 +1204,7 @@ impl Db {
             None => Db::blank(dir, Some(lock), opts, manifest, Some(wal), cb),
         };
         db.owner = true;
-        let _ = fs::remove_file(db.dir.join("RULES.tmp"));
+        let _ = crate::fsio::remove_if_there(&db.dir.join("RULES.tmp"));
         match fs::read(db.dir.join("RULES")) {
             Ok(b) => db.install_rules(RuleSet::decode(&b)?),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -1309,11 +1306,11 @@ impl Db {
         self.flush()?;
         let tmp = self.dir.join("RULES.tmp");
         {
-            let mut f = fs::File::create(&tmp)?;
+            let mut f = crate::fsio::create(&tmp)?;
             std::io::Write::write_all(&mut f, &rs.encode())?;
             wal::sync_file(&f, self.opts.sync)?;
         }
-        fs::rename(&tmp, self.dir.join("RULES"))?;
+        crate::fsio::rename(&tmp, &self.dir.join("RULES"))?;
         wal::sync_dir(&self.dir, self.opts.sync)?;
         // sessions held in memory carry the old rules' values: they are read again when needed
         for (_, a) in self.active.drain() {
@@ -3370,7 +3367,7 @@ impl Db {
             if let Some(n) = parse_num(&name, "wal-", ".log")
                 && n < keep_from
             {
-                fs::remove_file(self.dir.join(&name))?;
+                crate::fsio::remove_file(&self.dir.join(&name))?;
             }
         }
         Ok(())
@@ -3416,7 +3413,7 @@ impl Db {
                 for n in outputs {
                     let p = seg_path(&self.dir, n);
                     crate::block::forget(&p);
-                    let _ = fs::remove_file(p);
+                    let _ = crate::fsio::remove_file(&p);
                 }
                 Err(e)
             }

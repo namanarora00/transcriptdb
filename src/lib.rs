@@ -14,6 +14,7 @@ pub mod check;
 pub mod claude;
 pub mod codec;
 pub mod db;
+pub mod fsio;
 #[cfg(feature = "duckdb")]
 pub mod duck;
 pub mod h2h;
@@ -22,6 +23,7 @@ pub mod json;
 pub mod layout;
 pub mod manifest;
 pub mod pg;
+pub mod powerloss;
 pub mod query;
 pub mod record;
 pub mod rule_check;

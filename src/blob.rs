@@ -14,8 +14,8 @@
 
 use crate::block::handle;
 use crate::codec::{corrupt, Result};
+use crate::fsio::{self, WFile};
 use crate::wal::{sync_file, SyncMode};
-use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
@@ -28,7 +28,7 @@ pub fn blob_path(dir: &Path, num: u32) -> PathBuf {
 
 /// Appends one flush's payloads to a blob file.
 pub struct BlobAppend {
-    f: BufWriter<File>,
+    f: BufWriter<WFile>,
     pos: u64,
 }
 
@@ -37,12 +37,12 @@ impl BlobAppend {
     pub fn open(dir: &Path, num: u32, len: u64) -> Result<BlobAppend> {
         let path = blob_path(dir, num);
         let (f, pos) = if len == 0 {
-            let mut f = OpenOptions::new().write(true).create(true).truncate(true).open(&path)?;
+            let mut f = fsio::create(&path)?;
             f.write_all(MAGIC)?;
             (f, MAGIC.len() as u64)
         } else {
-            let f = OpenOptions::new().append(true).open(&path)?;
-            let have = f.metadata()?.len();
+            let mut f = fsio::open_append(&path)?;
+            let have = f.len()?;
             if have < len {
                 return corrupt(format!("blob file {num} is shorter than the manifest says"));
             }
@@ -87,14 +87,14 @@ impl BlobAppend {
 /// that did not finish left after it; returns the bytes cut.
 pub fn trim(dir: &Path, num: u32, len: u64, mode: SyncMode) -> Result<u64> {
     let path = blob_path(dir, num);
-    let f = match OpenOptions::new().read(true).write(true).open(&path) {
+    let mut f = match fsio::open_rw(&path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return corrupt(format!("blob file {num} is missing")),
         Err(e) => return Err(e.into()),
     };
-    let have = f.metadata()?.len();
+    let have = f.len()?;
     let mut head = [0u8; 8];
-    if have < len || len < 8 || f.read_exact_at(&mut head, 0).is_err() || &head != MAGIC {
+    if have < len || len < 8 || f.file().read_exact_at(&mut head, 0).is_err() || &head != MAGIC {
         return corrupt(format!("blob file {num} is shorter than the manifest says, or not a blob file of this version"));
     }
     if have > len {

@@ -26,10 +26,10 @@ use crate::record::ReqRec;
 use crate::stats::StatsBuilder;
 use crate::textindex::{self, TextIndexBuilder, UnitBuild};
 use crate::steps::{self, StepRow};
+use crate::fsio::{self, WFile};
 use crate::wal::{sync_file, SyncMode};
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
@@ -836,7 +836,7 @@ struct Pending {
 const PENDING_BYTES: usize = 32 << 20;
 
 pub struct SegWriter {
-    f: BufWriter<File>,
+    f: BufWriter<WFile>,
     pos: u64,
     /// For a flush: one thread, no dictionary.
     comp: Option<zstd::bulk::Compressor<'static>>,
@@ -862,7 +862,7 @@ pub struct SegWriter {
 
 impl SegWriter {
     pub fn create(dir: &Path, num: u32, frame: usize, codec: Codec, seg_level: u8, max_seq: u64) -> Result<SegWriter> {
-        let f = OpenOptions::new().write(true).create(true).truncate(true).open(seg_path(dir, num))?;
+        let f = fsio::create(&seg_path(dir, num))?;
         let mut f = BufWriter::with_capacity(1 << 20, f);
         f.write_all(SEG_MAGIC)?;
         let plain = codec.dict.is_empty() && codec.threads <= 1;

@@ -146,7 +146,7 @@ pub fn start(cfg: ServerConfig) -> std::io::Result<Running> {
     if cfg.token.is_none() && !cfg.bind.ip().is_loopback() {
         return Err(std::io::Error::other("a server listening beyond loopback needs a token"));
     }
-    std::fs::create_dir_all(&cfg.root)?;
+    crate::fsio::create_dir_durable(&cfg.root, cfg.store.sync)?;
     let listener = TcpListener::bind(cfg.bind)?;
     listener.set_nonblocking(true)?;
     let addr = listener.local_addr()?;
@@ -773,6 +773,6 @@ fn delete_project(sh: &Shared, p: &str) -> Result<Answer, Answer> {
         return Err(err(404, "no such project"));
     }
     crate::block::wait_removed();
-    std::fs::remove_dir_all(&dir).map_err(|e| err(500, &format!("removing the project: {e}")))?;
+    crate::fsio::remove_dir_all(&dir).map_err(|e| err(500, &format!("removing the project: {e}")))?;
     Ok(ok_json(r#"{"ok":true}"#.into()))
 }
