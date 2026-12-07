@@ -35,6 +35,10 @@ pub enum Op {
     Sync(PathBuf),
     /// The directory's entries made durable.
     SyncDir(PathBuf),
+    /// A file sync that failed by plan with [`FaultPlan::lose`] while tracing: what was
+    /// written since the file's last good sync never reaches the disk, though the file still
+    /// reads it (as on Linux, which marks the pages clean after a writeback error).
+    SyncLost(PathBuf),
     Rename(PathBuf, PathBuf),
     Remove(PathBuf),
     RemoveDir(PathBuf),
@@ -55,7 +59,9 @@ pub enum FaultKind {
 /// `"syncdir"`, `"rename"`, `"remove"`, `"create"`, `"setlen"`, `"mkdir"`). With `lose`,
 /// a file sync that fails also loses what it was to make durable: the bytes written since
 /// the file's last good sync turn to zeros, as Linux may do after a writeback error (it
-/// marks the pages clean, and a later sync that succeeds does not bring them back).
+/// marks the pages clean, and a later sync that succeeds does not bring them back). While
+/// tracing, the loss is hidden as on Linux: the file still reads what was written, and the
+/// trace notes [`Op::SyncLost`] for the power-loss model, whose disk never gets those bytes.
 #[derive(Debug, Clone)]
 pub struct FaultPlan {
     pub at: u64,
@@ -103,6 +109,18 @@ pub fn trace_take() -> Vec<Op> {
 
 pub fn tracing() -> bool {
     ON.load(Ordering::Relaxed) && STATE.lock().unwrap().trace.is_some()
+}
+
+/// Record `op` if tracing; whether it was.
+fn note(op: Op) -> bool {
+    let mut s = STATE.lock().unwrap();
+    match &mut s.trace {
+        Some(t) => {
+            t.push(op);
+            true
+        }
+        None => false,
+    }
 }
 
 /// Add a note to the trace at this point (nothing when not tracing).
@@ -224,7 +242,7 @@ impl WFile {
             }
             Err(e) => {
                 let synced = self.synced.load(Ordering::Relaxed);
-                if INJECTED.take() && self.pos > synced {
+                if INJECTED.take() && self.pos > synced && !note(Op::SyncLost(self.path.clone())) {
                     use std::os::unix::fs::FileExt;
                     let lost = vec![0u8; (self.pos - synced) as usize];
                     OpenOptions::new().write(true).open(&self.path)?.write_all_at(&lost, synced)?;

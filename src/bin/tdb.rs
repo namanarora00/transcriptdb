@@ -1483,7 +1483,8 @@ fn fault_test(a: &Args) {
 /// `tdb power-test`: trace seeded workloads, cut the power at every point of each trace on
 /// several simulated disks, and check the store on each (see `powerloss.rs`). `--mode`
 /// picks the workload: one store, the real server with clients and project deletes, or both
-/// (runs take turns). With `--replay RUN,CUT,DISK --out DIR`, write that one disk of a store
+/// (runs take turns). `--sync-faults 1` fails one file sync per server run, hiding the loss
+/// as Linux does, so the server must open the project again. With `--replay RUN,CUT,DISK --out DIR`, write that one disk of a store
 /// run to DIR to look at; failed disks of server runs are kept beside the scratch directory.
 fn power_test(a: &Args) {
     use transcriptdb::powerloss;
@@ -1496,6 +1497,7 @@ fn power_test(a: &Args) {
         sessions: a.num("sessions", 6),
         per_session: a.num("per", 24) as usize,
         max_failures: 40,
+        sync_faults: a.num("sync-faults", 0) == 1,
         mode: match a.get("mode").unwrap_or("both") {
             "db" => powerloss::Mode::Db,
             "server" => powerloss::Mode::Server,
@@ -2343,12 +2345,46 @@ fn ballast(path: &Path, max: u64, r: &mut Rng) -> u64 {
     n
 }
 
+/// For the full test: every acknowledged request reads back with its bytes, and each failed
+/// put that is there has them (it counts as acknowledged from then on). False when the server
+/// stops answering.
+fn full_verify(h: &mut transcriptdb::powerloss::Http, want: &HashMap<String, [u8; 32]>, acked: &mut Vec<(usize, String)>, maybe: &mut Vec<(usize, String)>, rep: &mut KillReport, when: &str) -> bool {
+    let get = |h: &mut transcriptdb::powerloss::Http, p: usize, id: &str, rep: &mut KillReport| match h.call("GET", &format!("/v1/p/p{p}/requests/{id}?part=body"), b"") {
+        Ok((200, b)) => Some(Some(b)),
+        Ok((404, _)) => Some(None),
+        other => {
+            rep.fail("server", format!("{when}: reading {id}: {other:?}"));
+            None
+        }
+    };
+    for (p, id) in acked.iter() {
+        rep.checked += 1;
+        match get(h, *p, id, rep) {
+            Some(Some(b)) if sha256(&b) == want[id] => {}
+            Some(Some(_)) => rep.fail("wrong", format!("{when}: bytes of {id}")),
+            Some(None) => rep.fail("lost", format!("{when}: acknowledged {id}")),
+            None => return false,
+        }
+    }
+    for (p, id) in std::mem::take(maybe) {
+        match get(h, p, &id, rep) {
+            Some(Some(b)) if sha256(&b) == want[&id] => acked.push((p, id)),
+            Some(Some(_)) => rep.fail("wrong", format!("{when}: bytes of {id} (a failed put)")),
+            Some(None) => {}
+            None => return false,
+        }
+    }
+    true
+}
+
 /// `tdb full-test --root DIR [--rounds 3] [--seed 1] [--ballast-mb 8]`, DIR on a small
 /// volume of its own: the real server fills the disk. Puts that fail must not be
-/// acknowledged, reads go on, the server stays up. Then it is killed, space is freed (a
-/// ballast file written first is removed) and it starts again: every acknowledged request
-/// reads back exactly, failed puts are there whole or not at all, and puts work again.
-/// Later rounds start on a disk already full of the earlier rounds' data.
+/// acknowledged, reads go on, the server stays up. Then space is freed (a ballast file
+/// written first is removed): the same server takes writes again on its own, opening each
+/// project that stopped, and every acknowledged request reads back exactly; failed puts are
+/// there whole or not at all. Then it is killed and started again, and all of that holds
+/// still, and puts work. Later rounds start on a disk already full of the earlier rounds'
+/// data.
 fn full_test(a: &Args) {
     use transcriptdb::powerloss::Http;
     let root = PathBuf::from(a.get("root").expect("--root DIR"));
@@ -2426,7 +2462,10 @@ fn full_test(a: &Args) {
                     Ok((200, _)) => rep.fail("wrong", format!("round {round}: bytes of {id} read while the disk was full")),
                     // a store stopped by the error cannot show its latest writes until opened
                     // again: it must say so, never "no such request"
-                    Ok((503, _)) => *statuses.entry("read 503".into()).or_default() += 1,
+                    Ok((503, b)) => {
+                        let why = String::from_utf8_lossy(&b).chars().skip(10).take(50).collect::<String>();
+                        *statuses.entry(format!("read 503 ({why})")).or_default() += 1
+                    }
                     Ok((st, b)) => rep.fail("server", format!("round {round}: reading {id} while the disk was full: {st} {}", String::from_utf8_lossy(&b))),
                     Err(e) => {
                         rep.fail("server", format!("round {round}: reading while full: {e}"));
@@ -2439,9 +2478,38 @@ fn full_test(a: &Args) {
             Ok((200, _)) => {}
             other => rep.fail("server", format!("round {round}: not answering with the disk full: {other:?}")),
         }
+        // space comes back: the same server takes writes again on its own (each project that
+        // stopped is opened again) and holds everything it acknowledged
+        let _ = std::fs::remove_file(&ballast_path);
+        let t = Instant::now();
+        for p in 0..KP {
+            let reqs = synth::session(seed, no, 2);
+            no += 1;
+            want.extend(reqs.iter().map(|q| (q.id.clone(), kill_body(q))));
+            loop {
+                match h.call("POST", &format!("/v1/p/p{p}/put"), put_body(&reqs).as_bytes()) {
+                    Ok((200, b)) if b.windows(9).filter(|w| w == br#"{"stored""# || w == br#"{"duplic"#).count() == reqs.len() => {
+                        acked.extend(reqs.iter().map(|q| (p, q.id.clone())));
+                        break;
+                    }
+                    Ok((st, _)) if st >= 500 && t.elapsed() < Duration::from_secs(60) => {
+                        *statuses.entry(format!("put {st} with space freed")).or_default() += 1;
+                        std::thread::sleep(Duration::from_millis(200));
+                    }
+                    other => {
+                        rep.fail("server", format!("round {round}: p{p} takes no writes with space freed, without a restart: {other:?}"));
+                        maybe.extend(reqs.iter().map(|q| (p, q.id.clone())));
+                        break;
+                    }
+                }
+            }
+        }
+        let back_s = t.elapsed().as_secs_f64();
+        if !full_verify(&mut h, &want, &mut acked, &mut maybe, &mut rep, &format!("round {round}, space freed, same server")) {
+            break 'rounds;
+        }
         let _ = child.kill();
         let _ = child.wait();
-        let _ = std::fs::remove_file(&ballast_path);
         let (mut child, lines) = kill_spawn(&exe, &root, "fsync", 0);
         let addr = match kill_addr(&lines) {
             Ok(x) => x,
@@ -2453,30 +2521,8 @@ fn full_test(a: &Args) {
             }
         };
         let mut h = Http::new(addr).expect("connect");
-        let get = |h: &mut Http, p: usize, id: &str, rep: &mut KillReport| match h.call("GET", &format!("/v1/p/p{p}/requests/{id}?part=body"), b"") {
-            Ok((200, b)) => Some(Some(b)),
-            Ok((404, _)) => Some(None),
-            other => {
-                rep.fail("server", format!("round {round}: reading {id} after the restart: {other:?}"));
-                None
-            }
-        };
-        for (p, id) in &acked {
-            rep.checked += 1;
-            match get(&mut h, *p, id, &mut rep) {
-                Some(Some(b)) if sha256(&b) == want[id] => {}
-                Some(Some(_)) => rep.fail("wrong", format!("round {round}: bytes of {id}")),
-                Some(None) => rep.fail("lost", format!("round {round}: acknowledged {id}")),
-                None => break 'rounds,
-            }
-        }
-        for (p, id) in std::mem::take(&mut maybe) {
-            match get(&mut h, p, &id, &mut rep) {
-                Some(Some(b)) if sha256(&b) == want[&id] => acked.push((p, id)),
-                Some(Some(_)) => rep.fail("wrong", format!("round {round}: bytes of {id} (a failed put)")),
-                Some(None) => {}
-                None => break 'rounds,
-            }
+        if !full_verify(&mut h, &want, &mut acked, &mut maybe, &mut rep, &format!("round {round}, after a restart")) {
+            break 'rounds;
         }
         // and it takes writes again (into the space freed)
         for p in 0..KP {
@@ -2490,7 +2536,7 @@ fn full_test(a: &Args) {
         }
         let _ = child.kill();
         let _ = child.wait();
-        println!("  round {round}: {} MB freed, {} requests acknowledged this round ({} in all), {failed_puts} failed puts so far, {full_reads} reads while full, lost {}, wrong {}, server errors {}, {:.0}s", freed >> 20, acked.len() - acked_before, acked.len(), rep.lost, rep.wrong, rep.server_errors, t0.elapsed().as_secs_f64());
+        println!("  round {round}: {} MB freed, {} requests acknowledged this round ({} in all), {failed_puts} failed puts so far, {full_reads} reads while full, writes back {back_s:.1}s after space was freed (no restart), lost {}, wrong {}, server errors {}, {:.0}s", freed >> 20, acked.len() - acked_before, acked.len(), rep.lost, rep.wrong, rep.server_errors, t0.elapsed().as_secs_f64());
     }
     let _ = std::fs::remove_file(&ballast_path);
     println!(

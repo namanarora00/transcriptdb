@@ -89,6 +89,44 @@ fn rebuild_through_flush_reopen_and_compact() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// Every file of `dir` with its bytes.
+fn files_of(dir: &std::path::Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+    std::fs::read_dir(dir).unwrap().flatten().map(|e| (e.file_name().to_string_lossy().into_owned(), std::fs::read(e.path()).unwrap())).collect()
+}
+
+#[test]
+fn a_read_only_open_reads_the_log_and_changes_no_file() {
+    let dir = tmpdir("read-only");
+    let reqs = traffic(6, 3, 20);
+    let (flushed, logged) = reqs.split_at(30);
+    {
+        let mut db = Db::open(&dir, opts(1 << 30)).unwrap();
+        for q in flushed {
+            put(&mut db, q);
+        }
+        db.flush().unwrap();
+        for q in logged {
+            put(&mut db, q);
+        }
+        db.commit().unwrap();
+        // dropped with requests only in the log, like a killed process
+    }
+    let before = files_of(&dir);
+    {
+        let mut db = Db::open_read_only(&dir, opts(1 << 30), "the disk is full").unwrap();
+        check_all(&db, &reqs);
+        let q = &synth::session(6, 99, 1)[0];
+        let e = db.put(&Put { session: &q.session, agent: &q.agent, id: &q.id, time: &q.time, meta: b"", body: &q.body, response: b"" }).unwrap_err();
+        assert!(e.to_string().contains("read-only"), "{e}");
+        assert!(db.flush().is_err() && db.vacuum().is_err());
+    }
+    assert_eq!(files_of(&dir), before, "a read-only open changed a file");
+    let db = Db::open(&dir, opts(1 << 30)).unwrap();
+    assert_eq!(db.recovery.replayed, logged.len());
+    check_all(&db, &reqs);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[test]
 fn committed_puts_survive_without_flush() {
     let dir = tmpdir("wal");

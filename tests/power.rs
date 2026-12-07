@@ -7,6 +7,8 @@ use std::io::Write;
 use std::sync::Mutex;
 use transcriptdb::fsio::{self, FaultKind, FaultPlan, Op};
 use transcriptdb::synth::{self, SynthRequest};
+use transcriptdb::powerloss::Http;
+use transcriptdb::server::{self, ServerConfig};
 use transcriptdb::{faults, powerloss, Db, Options, Put, Request, Store, StoreOptions, SyncMode};
 
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
@@ -142,6 +144,52 @@ fn a_failed_sync_poisons_the_server_store() {
     store.close();
     drop(store);
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_server_opens_a_stopped_project_again_on_its_own() {
+    let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let root = std::env::temp_dir().join(format!("tdb-reopen-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let cfg = ServerConfig { root: root.clone(), bind: "127.0.0.1:0".parse().unwrap(), store: Options { sync: SyncMode::Fsync, ..Options::default() }, ..ServerConfig::default() };
+    let srv = server::start(cfg).unwrap();
+    let mut h = Http::new(srv.addr).unwrap();
+    let qs = synth::session(5, 1, 3);
+    let one = |q: &SynthRequest| format!(r#"[{{"id":"{}","session":"{}","body":{}}}]"#, q.id, q.session, String::from_utf8_lossy(&q.body)).into_bytes();
+    let (st, b) = h.call("POST", "/v1/p/a/put", &one(&qs[0])).unwrap();
+    assert_eq!(st, 200, "{}", String::from_utf8_lossy(&b));
+    first_sync_fails();
+    let (st, b) = h.call("POST", "/v1/p/a/put", &one(&qs[1])).unwrap();
+    fsio::fail_clear();
+    assert_eq!(st, 503, "{}", String::from_utf8_lossy(&b));
+    // the next request opens the project again from the disk: what was acknowledged is
+    // there, and it takes writes
+    let (st, b) = h.call("GET", &format!("/v1/p/a/requests/{}", qs[0].id), b"").unwrap();
+    assert_eq!(st, 200, "{}", String::from_utf8_lossy(&b));
+    let (st, b) = h.call("POST", "/v1/p/a/put", &one(&qs[2])).unwrap();
+    assert!(st == 200 && b.windows(9).any(|w| w == br#"{"stored""#), "{st} {}", String::from_utf8_lossy(&b));
+    let (st, _) = h.call("GET", &format!("/v1/p/a/requests/{}", qs[2].id), b"").unwrap();
+    assert_eq!(st, 200);
+    srv.stop(std::time::Duration::from_secs(5));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn small_power_test_with_lost_syncs_passes() {
+    let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let cfg = powerloss::Config {
+        runs: 2,
+        variants: 1,
+        threads: 4,
+        scratch: std::env::temp_dir().join(format!("tdb-power-lost-{}", std::process::id())),
+        mode: powerloss::Mode::Server,
+        sync_faults: true,
+        ..powerloss::Config::default()
+    };
+    let rep = powerloss::run(&cfg, &mut |_| {});
+    assert!(rep.coverage.get("failed sync, its bytes lost").copied().unwrap_or(0) > 0, "{rep:?}");
+    assert!(rep.coverage.get("acknowledged after a lost sync").copied().unwrap_or(0) > 0, "{rep:?}");
+    assert_eq!(rep.bad(), 0, "{:#?}", rep.failures);
 }
 
 #[test]

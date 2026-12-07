@@ -1183,14 +1183,33 @@ impl Db {
     }
 
     pub fn open(dir: impl AsRef<Path>, opts: Options) -> Result<Db> {
-        let dir = dir.as_ref().to_path_buf();
-        crate::fsio::create_dir_durable(&dir, opts.sync)?;
+        Db::open_with(dir.as_ref(), opts, None)
+    }
+
+    /// Open an existing store to read only, changing no file: for a disk that takes no
+    /// writes (it is full, or failing). What the log holds is read into memory, as by
+    /// [`Db::open`], but not put in files; every change is refused, saying `why`.
+    pub fn open_read_only(dir: impl AsRef<Path>, opts: Options, why: &str) -> Result<Db> {
+        Db::open_with(dir.as_ref(), opts, Some(why))
+    }
+
+    fn open_with(dir: &Path, opts: Options, read_only: Option<&str>) -> Result<Db> {
+        let dir = dir.to_path_buf();
+        let ro = read_only.is_some();
+        if ro && !dir.join("MANIFEST").exists() {
+            return Err(bad(format!("{}: no store to open read-only", dir.display())));
+        }
+        if !ro {
+            crate::fsio::create_dir_durable(&dir, opts.sync)?;
+        }
         let lock = crate::fsio::open_or_create(&dir.join("LOCK"))?;
         if unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(&lock), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             return Err(Error::BadRequest(format!("{} is open in another process", dir.display())));
         }
         crate::block::forget_dir(&dir);
-        let _ = crate::fsio::remove_if_there(&dir.join("MANIFEST.tmp"));
+        if !ro {
+            let _ = crate::fsio::remove_if_there(&dir.join("MANIFEST.tmp"));
+        }
         let manifest = match Manifest::load(&dir)? {
             Some(m) => m,
             None => {
@@ -1214,30 +1233,33 @@ impl Db {
             // (a file this process doomed may be deleted by its deleter thread meanwhile)
             let remove = |p: PathBuf| crate::fsio::remove_if_there(&p);
             if let Some(n) = file {
-                if !live.contains(&(n as u32)) {
+                if !live.contains(&(n as u32)) && !ro {
                     remove(dir.join(&name))?;
                     rec.orphans_removed += 1;
                 }
             } else if let Some(n) = parse_num(&name, "wal-", ".log") {
-                if n < manifest.wal_start {
+                if n >= manifest.wal_start {
+                    wal_nums.push(n);
+                } else if !ro {
                     remove(dir.join(&name))?;
                     rec.orphans_removed += 1;
-                } else {
-                    wal_nums.push(n);
                 }
             }
         }
         wal_nums.sort_unstable();
         let new_wal = wal_nums.last().map(|n| n + 1).unwrap_or(manifest.wal_start).max(manifest.wal_start);
-        let wal = WalWriter::create(&dir, new_wal, opts.sync)?;
+        let wal = if ro { None } else { Some(WalWriter::create(&dir, new_wal, opts.sync)?) };
         crate::block::set_open_files(opts.open_files);
         let cb = opts.cache_bytes;
         let mut db = match opts.cache_pool.clone() {
-            Some(pool) => Db::with_caches(dir, Some(lock), opts, manifest, Some(wal), Arc::new(Caches::new(pool))),
-            None => Db::blank(dir, Some(lock), opts, manifest, Some(wal), cb),
+            Some(pool) => Db::with_caches(dir, Some(lock), opts, manifest, wal, Arc::new(Caches::new(pool))),
+            None => Db::blank(dir, Some(lock), opts, manifest, wal, cb),
         };
-        db.owner = true;
-        let _ = crate::fsio::remove_if_there(&db.dir.join("RULES.tmp"));
+        // a read-only store owns no files: nothing of it is removed when it is dropped
+        db.owner = !ro;
+        if !ro {
+            let _ = crate::fsio::remove_if_there(&db.dir.join("RULES.tmp"));
+        }
         match fs::read(db.dir.join("RULES")) {
             Ok(b) => db.install_rules(RuleSet::decode(&b)?),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -1250,7 +1272,10 @@ impl Db {
             rec.segments += 1;
         }
         for &(n, len) in &db.manifest.blobs {
-            rec.blob_tail_bytes += blob::trim(&db.dir, n, len, db.opts.sync)?;
+            // (read-only, a tail past `len` is there but never read)
+            if !ro {
+                rec.blob_tail_bytes += blob::trim(&db.dir, n, len, db.opts.sync)?;
+            }
             db.blob_files.insert(n, BlobFile::new(blob_path(&db.dir, n), len));
         }
         for &n in &db.manifest.runs {
@@ -1287,10 +1312,31 @@ impl Db {
                 }
                 let len = fs::metadata(&p)?.len();
                 rec.torn_bytes = len - c.valid_len;
-                wal::truncate(&p, c.valid_len, db.opts.sync)?;
+                if !ro {
+                    wal::truncate(&p, c.valid_len, db.opts.sync)?;
+                }
             }
         }
         db.recovery = rec;
+        if let Some(why) = read_only {
+            db.broken = Some(format!("opened read-only: {why}"));
+            return Ok(db);
+        }
+        // Every older log is retired before any new write, what it held put in files of its
+        // own and synced: a log can read here what never reached the disk (after a failed
+        // sync Linux keeps showing the bytes it lost, even its first bytes), and writes
+        // acknowledged later must not sit behind it (after a power cut, a log damaged before
+        // newer ones stops the open). RocksDB and LevelDB flush what they recover too.
+        if db.recovery.replayed > 0 {
+            db.flush()?;
+        } else if db.manifest.wal_start < new_wal {
+            let mut man = db.manifest.clone();
+            man.generation += 1;
+            man.wal_start = new_wal;
+            man.store(&db.dir, db.opts.sync)?;
+            db.manifest = man;
+            db.remove_old_wal(new_wal)?;
+        }
         Ok(db)
     }
 
@@ -4117,10 +4163,16 @@ impl Db {
         self.load_core(s)
     }
 
-    /// The session's (session id, agent id). Panics if the session cannot be read.
+    /// The session's (session id, agent id). Panics if the session cannot be read: for tools
+    /// and checks; queries and the server use [`Db::try_session_key`].
     pub fn session_key(&self, s: u32) -> (String, String) {
-        let (a, b) = self.session_names(s).expect("read session");
-        (a.to_string(), b.to_string())
+        self.try_session_key(s).expect("read session")
+    }
+
+    /// The session's (session id, agent id), or why it cannot be read (a damaged file).
+    pub fn try_session_key(&self, s: u32) -> Result<(String, String)> {
+        let (a, b) = self.session_names(s)?;
+        Ok((a.to_string(), b.to_string()))
     }
 
     /// The session's session id and agent id, kept once looked up (a session's key never

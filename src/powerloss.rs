@@ -167,7 +167,7 @@ impl Disk {
     pub fn apply(&mut self, op: &Op) -> Result<(), String> {
         let path = match op {
             Op::Mark(_) => return Ok(()),
-            Op::Mkdir(p) | Op::Create(p) | Op::Sync(p) | Op::SyncDir(p) | Op::Remove(p) | Op::RemoveDir(p) | Op::Rename(p, _) => p,
+            Op::Mkdir(p) | Op::Create(p) | Op::Sync(p) | Op::SyncLost(p) | Op::SyncDir(p) | Op::Remove(p) | Op::RemoveDir(p) | Op::Rename(p, _) => p,
             Op::Write { path, .. } | Op::SetLen { path, .. } => path,
         };
         if op == &Op::SyncDir(self.root.clone()) {
@@ -222,8 +222,19 @@ impl Disk {
             }
             Op::Sync(_) => {
                 let f = self.file_mut(&rel)?;
-                f.durable = f.vol.clone();
+                f.durable = landed(f);
                 f.pending.clear();
+            }
+            Op::SyncLost(_) => {
+                // never written: zeros where the writes went (the file keeps its length)
+                let f = self.file_mut(&rel)?;
+                for op in std::mem::take(&mut f.pending) {
+                    let op = match op {
+                        DataOp::Write(off, d) => DataOp::Write(off, vec![0; d.len()]),
+                        x => x,
+                    };
+                    apply_data(&mut f.durable, &op);
+                }
             }
             Op::SyncDir(_) => {
                 let id = self.lookup(&rel)?;
@@ -288,6 +299,16 @@ impl Disk {
     }
 }
 
+/// What is durable once every change since the last sync lands: what the file reads, but
+/// for bytes a failed sync lost.
+fn landed(f: &FileN) -> Vec<u8> {
+    let mut b = f.durable.clone();
+    for op in &f.pending {
+        apply_data(&mut b, op);
+    }
+    b
+}
+
 /// A file's bytes after a power cut (see the module notes).
 fn crash_file(f: &FileN, r: &mut Rng) -> Vec<u8> {
     let n = f.pending.len();
@@ -296,7 +317,7 @@ fn crash_file(f: &FileN, r: &mut Rng) -> Vec<u8> {
     }
     match r.below(3) {
         0 => return f.durable.clone(),
-        1 => return f.vol.clone(),
+        1 => return landed(f),
         _ => {}
     }
     // the length after each prefix of the changes
@@ -373,6 +394,11 @@ pub struct Config {
     pub max_failures: usize,
     /// Which workload the runs trace.
     pub mode: Mode,
+    /// In server runs, one file sync fails at a seeded point and loses what it was to make
+    /// durable, hidden as on Linux (see [`fsio::Op::SyncLost`]): the project stops, the
+    /// server opens it again, the clients carry on, and every project must take writes
+    /// again by the end of the run. The disks then never hold the lost bytes.
+    pub sync_faults: bool,
 }
 
 /// The workload a run traces.
@@ -390,7 +416,7 @@ pub enum Mode {
 
 impl Default for Config {
     fn default() -> Config {
-        Config { runs: 10, seed: 1, variants: 3, threads: 4, scratch: std::env::temp_dir().join("tdb-power"), per_session: 24, sessions: 6, max_failures: 40, mode: Mode::Both }
+        Config { runs: 10, seed: 1, variants: 3, threads: 4, scratch: std::env::temp_dir().join("tdb-power"), per_session: 24, sessions: 6, max_failures: 40, mode: Mode::Both, sync_faults: false }
     }
 }
 
@@ -814,7 +840,14 @@ fn workload_server(cfg: &Config, run: u64, root: &Path) -> Result<Traced, String
     }
     let sent: Mutex<HashMap<String, usize>> = Mutex::new(HashMap::new());
     let srv_root = root.join("srv");
+    let faults = cfg.sync_faults;
     fsio::trace_start();
+    if faults {
+        // a run makes over a hundred file syncs: nearly every run sees its fault
+        let at = Rng::new(seed ^ run.wrapping_mul(0x51_7cc1_b727_220a) ^ 0xfa17).below(100);
+        fsio::fail(fsio::FaultPlan { at, kind: fsio::FaultKind::Io, sticky: false, only: Some("sync"), lose: true });
+    }
+    let want_ref = &mut want;
     let result = (|| -> Result<(), String> {
         let srv = server::start(server_config(&srv_root, workload_opts(run))).map_err(|e| e.to_string())?;
         let addr = srv.addr;
@@ -834,8 +867,9 @@ fn workload_server(cfg: &Config, run: u64, root: &Path) -> Result<Traced, String
                             }
                             let p = r.below(PROJECTS as u64) as usize;
                             let x = r.below(100);
-                            // a request racing a delete may find the project closed under it
-                            let raced = |st: u16, b: &[u8]| st == 409 || (st == 500 && String::from_utf8_lossy(b).contains("closed"));
+                            // a request racing a delete may find the project closed under it;
+                            // with a sync failing, a project stops and is opened again
+                            let raced = |st: u16, b: &[u8]| st == 409 || (st == 500 && String::from_utf8_lossy(b).contains("closed")) || (faults && st == 503);
                             if c == 0 && x < 4 {
                                 let (st, b) = h.call("DELETE", &format!("/v1/p/p{p}"), b"")?;
                                 if !(matches!(st, 200 | 404) || raced(st, &b)) {
@@ -866,10 +900,41 @@ fn workload_server(cfg: &Config, run: u64, root: &Path) -> Result<Traced, String
                 .collect();
             hs.into_iter().map(|h| h.join().unwrap()).collect::<Result<Vec<()>, String>>()
         });
+        // after a failed sync every project must take writes again: it was opened again
+        let r = r.and_then(|_| {
+            if !faults {
+                return Ok(());
+            }
+            let mut h = Http::new(addr).map_err(|e| e.to_string())?;
+            for p in 0..PROJECTS {
+                let qs = synth::session(seed, base + 90 + p as u64, 2);
+                for q in &qs {
+                    let body = split::blank_dropped(&q.body, &Keep::default()).unwrap_or_else(|_| q.body.clone());
+                    want_ref.insert(q.id.clone(), (base + 90 + p as u64, sha256(body.trim_ascii()), sha256(&response_of(&q.id))));
+                }
+                sent.lock().unwrap().extend(qs.iter().map(|q| (q.id.clone(), p)));
+                let t = std::time::Instant::now();
+                loop {
+                    let (st, b) = h.call("POST", &format!("/v1/p/p{p}/put"), &put_json(&qs))?;
+                    let ok = b.windows(9).filter(|w| w == br#"{"stored""# || w == br#"{"duplic"#).count();
+                    if st == 200 && ok == qs.len() {
+                        break;
+                    }
+                    if t.elapsed() > Duration::from_secs(40) {
+                        return Err(format!("p{p} takes no writes after a failed sync: {st} {}", String::from_utf8_lossy(&b)));
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+            Ok(())
+        });
         srv.stop(Duration::from_secs(10));
         crate::block::wait_removed();
         r.map(|_| ())
     })();
+    if faults {
+        fsio::fail_clear();
+    }
     let ops = fsio::trace_take();
     result?;
     Ok((ops, want, sent.into_inner().unwrap()))
@@ -1123,10 +1188,16 @@ pub fn run(cfg: &Config, progress: &mut dyn FnMut(&Report)) -> Report {
                     Op::Rename(_, to) => format!("rename to {}", name(to)),
                     Op::Mark(m) => format!("mark {}", m.split(' ').next().unwrap_or("")),
                     Op::Sync(_) => "sync".into(),
+                    Op::SyncLost(_) => "failed sync, its bytes lost".into(),
                     Op::SyncDir(_) => "sync dir".into(),
                     _ => continue,
                 };
                 *g.coverage.entry(k).or_default() += 1;
+            }
+            // what the server acknowledged once a sync had failed and lost its bytes
+            if let Some(i) = ops.iter().position(|o| matches!(o, Op::SyncLost(_))) {
+                let n: usize = ops[i..].iter().map(|o| match o { Op::Mark(m) if m.starts_with("SAVED ") => m.split(' ').count() - 2, _ => 0 }).sum();
+                *g.coverage.entry("acknowledged after a lost sync".into()).or_default() += n as u64;
             }
         }
         progress(&rep.lock().unwrap());
@@ -1252,5 +1323,30 @@ mod tests {
             }
         }
         assert!(both.0 && both.1);
+    }
+
+    #[test]
+    fn bytes_a_failed_sync_lost_never_come_back() {
+        let root = PathBuf::from("/r");
+        let mut d = Disk::new(&root);
+        for o in [
+            Op::Create(p(&root, "w")),
+            Op::SyncDir(root.clone()),
+            Op::Write { path: p(&root, "w"), off: 0, data: vec![1; 1000] },
+            Op::Sync(p(&root, "w")),
+            Op::Write { path: p(&root, "w"), off: 1000, data: vec![2; 600] },
+            Op::SyncLost(p(&root, "w")),
+            Op::Write { path: p(&root, "w"), off: 1600, data: vec![3; 10] },
+            Op::Sync(p(&root, "w")),
+        ] {
+            d.apply(&o).unwrap();
+        }
+        // a later sync that worked does not bring them back: the file still reads them, the
+        // disk never had them
+        let want: Vec<u8> = [vec![1u8; 1000], vec![0; 600], vec![3; 10]].concat();
+        for seed in 0..100 {
+            let files = d.crash(seed);
+            assert_eq!(files.iter().find(|f| f.0 == Path::new("w")).unwrap().1.as_ref().unwrap(), &want);
+        }
     }
 }

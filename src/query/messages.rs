@@ -98,8 +98,8 @@ fn value(db: &Db, u: &U, col: MsgCol) -> Result<Value, QError> {
             None => Value::Str(db.unit_texts(u.s, &[(u.node, u.block)]).map_err(qe)?[0].text.as_str().into()),
         },
         MsgCol::Chars => Value::Int(u.chars as i64),
-        MsgCol::Session => Value::Str(db.session_key(u.s).0.into()),
-        MsgCol::Agent => Value::Str(db.session_key(u.s).1.into()),
+        MsgCol::Session => Value::Str(db.try_session_key(u.s).map_err(qe)?.0.into()),
+        MsgCol::Agent => Value::Str(db.try_session_key(u.s).map_err(qe)?.1.into()),
         MsgCol::Node => Value::Int(u.node as i64),
         MsgCol::Block => Value::Int(u.block as i64),
         MsgCol::Time => {
@@ -689,7 +689,7 @@ pub fn fast_fits(t: &Table, aggs: &[(String, super::parse::AggFn, Option<Expr>)]
 /// `summarize` by session, agent and role without evaluating each row: the same groups in
 /// the same order (first seen) as the general path. A session here is its id as text: the
 /// main agent and its side agents are stored apart and share one.
-pub fn fast_summarize(db: &Db, t: &Table, aggs: &[(String, super::parse::AggFn, Option<Expr>)], by: &[(String, Expr)]) -> Table {
+pub fn fast_summarize(db: &Db, t: &Table, aggs: &[(String, super::parse::AggFn, Option<Expr>)], by: &[(String, Expr)]) -> Result<Table, QError> {
     use super::parse::AggFn;
     let by_session = by.iter().any(|(_, e)| is_col(e, "session"));
     let by_agent = by.iter().any(|(_, e)| is_col(e, "agent"));
@@ -742,9 +742,9 @@ pub fn fast_summarize(db: &Db, t: &Table, aggs: &[(String, super::parse::AggFn, 
         for (_, e) in by {
             let r = &t.rows[*first];
             vals.push(if is_col(e, "session") {
-                Value::Str(db.session_key(r.session).0.into())
+                Value::Str(db.try_session_key(r.session).map_err(qe)?.0.into())
             } else if is_col(e, "agent") {
-                Value::Str(db.session_key(r.session).1.into())
+                Value::Str(db.try_session_key(r.session).map_err(qe)?.1.into())
             } else {
                 Value::Str(if r.steps[2] == 1 { "user" } else { "assistant" }.into())
             });
@@ -763,5 +763,5 @@ pub fn fast_summarize(db: &Db, t: &Table, aggs: &[(String, super::parse::AggFn, 
         rows.push(Row { session: NONE, steps: [NONE; MAX_ELEMS], vals });
     }
     let cols = by.iter().map(|(n, _)| n.clone()).chain(aggs.iter().map(|(n, _, _)| n.clone())).collect();
-    Table { kind: Kind::Plain, cols, rows }
+    Ok(Table { kind: Kind::Plain, cols, rows })
 }

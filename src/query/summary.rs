@@ -1173,7 +1173,7 @@ impl Exec<'_> {
             if !test.possible_in(db, &ss, s, self.now)? {
                 return Ok(());
             }
-            let (sid, agent) = if pl.needs_sid || pl.needs_agent { db.session_key(s) } else { (String::new(), String::new()) };
+            let (sid, agent) = if pl.needs_sid || pl.needs_agent { db.try_session_key(s).map_err(qe)? } else { (String::new(), String::new()) };
             let sid = if pl.needs_sid { self.sids.borrow_mut().id(&sid) } else { 0 };
             let agent = if pl.needs_agent { self.agents.borrow_mut().id(&agent) } else { 0 };
             let field = pl.field.clone();

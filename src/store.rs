@@ -136,14 +136,25 @@ pub fn group_stats() -> GroupStats {
 
 impl Store {
     pub fn open(dir: impl AsRef<Path>, opts: Options, sopts: StoreOptions) -> Result<Store> {
-        let mut db = Db::open(dir, opts.clone())?;
+        let db = Db::open(dir, opts.clone())?;
+        Store::start(db, opts, sopts, None)
+    }
+
+    /// A store that only reads what the disk holds (see [`Db::open_read_only`]), for when it
+    /// takes no writes: it counts as stopped after `why`, so puts and changes are refused.
+    pub fn open_read_only(dir: impl AsRef<Path>, opts: Options, sopts: StoreOptions, why: &str) -> Result<Store> {
+        let db = Db::open_read_only(dir, opts.clone(), why)?;
+        Store::start(db, opts, sopts, Some(format!("opened read-only: {why}")))
+    }
+
+    fn start(mut db: Db, opts: Options, sopts: StoreOptions, stopped: Option<String>) -> Result<Store> {
         let first = Arc::new(db.snapshot()?);
         let shared = Arc::new(Shared {
             published: Mutex::new(Published { db: first, version: 0 }),
             fresh: Condvar::new(),
             version: AtomicU64::new(0),
             last_read: AtomicU64::new(0),
-            poisoned: Mutex::new(None),
+            poisoned: Mutex::new(stopped),
             stopping: AtomicBool::new(false),
             opened: Instant::now(),
         });
@@ -356,7 +367,12 @@ fn writer(mut db: Db, rx: Receiver<Job>, sh: Arc<Shared>, so: StoreOptions) {
         }
         match queued.pop_front() {
             Some(Job::Exec(f)) => {
+                // a store already stopped refuses the change whole: nothing to publish
+                let refused = db.broken().is_some();
                 f(&mut db);
+                if refused {
+                    continue;
+                }
                 // a change that failed part way leaves the store taking no writes
                 if let Some(why) = db.broken() {
                     let mut p = sh.poisoned.lock().unwrap();
@@ -452,8 +468,13 @@ fn run_group(db: &mut Db, sh: &Shared, group: Vec<(Vec<(Request, Prepared)>, Rep
     }
 }
 
-/// Publish a snapshot of the store as it is now.
+/// Publish a snapshot of the store as it is now. Never once it stopped after an error: it
+/// may hold writes that failed, and files no manifest on disk names.
 fn publish_now(db: &mut Db, sh: &Shared) {
+    if sh.poisoned.lock().unwrap().is_some() {
+        sh.fresh.notify_all();
+        return;
+    }
     let version = sh.version.load(Ordering::Acquire);
     if sh.published.lock().unwrap().version >= version {
         sh.fresh.notify_all();

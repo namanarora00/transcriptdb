@@ -102,9 +102,8 @@ fn build(cfg: &Config, store: &Path) -> HashMap<String, ([u8; 32], [u8; 32])> {
             db.vacuum().expect("vacuum");
         }
     }
-    drop(db);
-    crate::block::wait_removed();
-    let db = Db::open(store, opts).expect("reopen the store");
+    // read before closing, not after opening again: an open puts what the log holds in
+    // files of its own, and the cases must find requests still only in the log
     for q in QUERIES {
         crate::query::run(&db, q, 1).unwrap_or_else(|e| panic!("{q}: {e}"));
     }
@@ -114,6 +113,8 @@ fn build(cfg: &Config, store: &Path) -> HashMap<String, ([u8; 32], [u8; 32])> {
         let got = read_req(&db, &id).expect("read").expect("there");
         want.insert(id, got);
     }
+    drop(db);
+    crate::block::wait_removed();
     want
 }
 

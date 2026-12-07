@@ -19,6 +19,11 @@
 //!   wait on each other beyond that; requests to one session are applied in arrival order.
 //! - **Reads** run on the connection's thread against a snapshot, so a long query never
 //!   holds up writes, and a client always reads what it was told is stored.
+//! - **Disk errors.** A project whose store hits an I/O error (a failed sync, a full disk)
+//!   stops taking writes, as PostgreSQL stops after a failed fsync, and answers 503. The next
+//!   request to it opens it again from what is on disk; while that fails (the disk is still
+//!   full) the project is opened to read only, so reads go on, and opening it for writes is
+//!   tried again after 1 s, doubling to 16 s.
 //! - **Security.** With a token set, every request but `/health` must carry
 //!   `Authorization: Bearer <token>`; without one, the server only listens on loopback.
 //! - **Shutdown.** SIGINT or SIGTERM stops new connections, lets the requests at work
@@ -99,6 +104,11 @@ struct Shared {
     /// Projects being deleted: no store is opened or made for them until the delete is done.
     /// Checked while holding `stores`.
     deleting: Mutex<std::collections::HashSet<String>>,
+    /// Projects whose store stopped after an error and is being opened again (see
+    /// [`Shared::reopen`]). Checked while holding `stores`.
+    reopening: Mutex<std::collections::HashSet<String>>,
+    /// Projects whose last open failed: when to try again, the wait before that, and why.
+    retry: Mutex<HashMap<String, (Instant, Duration, String)>>,
     pool: Arc<crate::cache::Pool>,
     conns: AtomicUsize,
     stop: AtomicBool,
@@ -163,7 +173,7 @@ pub fn start(cfg: ServerConfig) -> std::io::Result<Running> {
     listener.set_nonblocking(true)?;
     let addr = listener.local_addr()?;
     let pool = crate::cache::Pool::new(cfg.cache_bytes);
-    let shared = Arc::new(Shared { cfg, stores: Mutex::new(HashMap::new()), deleting: Default::default(), pool, conns: AtomicUsize::new(0), stop: AtomicBool::new(false), started: Instant::now(), requests: AtomicUsize::new(0) });
+    let shared = Arc::new(Shared { cfg, stores: Mutex::new(HashMap::new()), deleting: Default::default(), reopening: Default::default(), retry: Default::default(), pool, conns: AtomicUsize::new(0), stop: AtomicBool::new(false), started: Instant::now(), requests: AtomicUsize::new(0) });
     let sh = shared.clone();
     let accept = std::thread::Builder::new().name("tdb-accept".into()).spawn(move || accept_loop(listener, sh))?;
     Ok(Running { addr, shared, accept: Some(accept) })
@@ -472,11 +482,29 @@ impl Shared {
         }
         let mut g = self.stores.lock().unwrap();
         if let Some(s) = g.get(project) {
-            return Ok(s.clone());
+            let Some(why) = s.poisoned() else { return Ok(s.clone()) };
+            // open read-only after a failed open: it serves reads (changes are answered 503)
+            // until it is time to try again
+            if self.retry_in(project).is_some() {
+                return Ok(s.clone());
+            }
+            let old = g.remove(project).unwrap();
+            self.reopening.lock().unwrap().insert(project.to_string());
+            drop(g);
+            return self.reopen(project, old, &why, create);
         }
         if self.deleting.lock().unwrap().contains(project) {
             return Err(err(409, "the project is being deleted"));
         }
+        if self.reopening.lock().unwrap().contains(project) {
+            return Err(err(503, "the project stopped after an error and is being opened again"));
+        }
+        self.open_store(&mut g, project, create)
+    }
+
+    /// Open `project`'s store into `g`, unless its last open failed a moment ago: then wait
+    /// (1 s, doubling to 16 s) before trying again, so a broken disk is not hammered.
+    fn open_store(&self, g: &mut HashMap<String, Arc<Store>>, project: &str, create: bool) -> Result<Arc<Store>, Answer> {
         let dir = self.cfg.root.join(project);
         if let Some(other) = case_clash(&self.cfg.root, project) {
             return Err(err(409, &format!("this disk does not tell letter case apart, and project {other:?} is there")));
@@ -484,11 +512,81 @@ impl Shared {
         if !create && !dir.join("MANIFEST").exists() {
             return Err(err(404, "no such project"));
         }
+        if let Some((left, why)) = self.retry_in(project) {
+            return Err(err(503, &format!("opening the project failed ({why}); trying again in {} ms", left.as_millis())));
+        }
         let opts = Options { cache_pool: Some(self.pool.clone()), cache_bytes: self.cfg.cache_bytes, ..self.cfg.store.clone() };
-        let s = Arc::new(Store::open(&dir, opts, self.cfg.pipeline.clone()).map_err(|e| err(500, &format!("opening the project: {e}")))?);
-        g.insert(project.to_string(), s.clone());
-        Ok(s)
+        match Store::open(&dir, opts.clone(), self.cfg.pipeline.clone()) {
+            Ok(s) => {
+                self.retry.lock().unwrap().remove(project);
+                let s = Arc::new(s);
+                g.insert(project.to_string(), s.clone());
+                Ok(s)
+            }
+            Err(e) => {
+                {
+                    let mut r = self.retry.lock().unwrap();
+                    let wait = r.get(project).map_or(Duration::from_secs(1), |x| (x.1 * 2).min(Duration::from_secs(16)));
+                    r.insert(project.to_string(), (Instant::now() + wait, wait, e.to_string()));
+                }
+                // an I/O error (a full or failing disk) may pass; damage will not. Meanwhile
+                // what the disk holds is read without changing it
+                if matches!(e, Error::Io(_))
+                    && dir.join("MANIFEST").exists()
+                    && let Ok(s) = Store::open_read_only(&dir, opts, self.cfg.pipeline.clone(), &e.to_string())
+                {
+                    let s = Arc::new(s);
+                    g.insert(project.to_string(), s.clone());
+                    return Ok(s);
+                }
+                Err(err(if matches!(e, Error::Io(_)) { 503 } else { 500 }, &format!("opening the project: {e}")))
+            }
+        }
     }
+
+    /// How long until opening `project` is tried again after a failed open, and why it
+    /// failed; `None` once it may be tried.
+    fn retry_in(&self, project: &str) -> Option<(Duration, String)> {
+        let r = self.retry.lock().unwrap();
+        let (at, _, why) = r.get(project)?;
+        at.checked_duration_since(Instant::now()).map(|left| (left, why.clone()))
+    }
+
+    /// Open again a project whose store stopped taking writes after an error (a failed sync,
+    /// a full disk), as a database restarts after a failed fsync: the old store is closed and
+    /// a new one is opened from what is on disk, never from what this process held. Requests
+    /// to the project meanwhile are answered 503.
+    fn reopen(&self, project: &str, old: Arc<Store>, why: &str, create: bool) -> Result<Arc<Store>, Answer> {
+        eprintln!("project {project}: stopped after an error ({why}); opening it again");
+        old.close();
+        // as for a delete: requests at work hold the old store and its snapshots, which
+        // delete the files their merges replaced by name when dropped
+        while Arc::strong_count(&old) > 1 {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        drop(old);
+        crate::block::wait_removed();
+        let mut g = self.stores.lock().unwrap();
+        let r = self.open_store(&mut g, project, create);
+        self.reopening.lock().unwrap().remove(project);
+        match &r {
+            Ok(s) if s.poisoned().is_some() => eprintln!("project {project}: open again to read only, the disk takes no writes ({})", s.poisoned().unwrap_or_default()),
+            Ok(_) => eprintln!("project {project}: open again"),
+            Err(a) => eprintln!("project {project}: opening it again failed: {}", String::from_utf8_lossy(&a.2)),
+        }
+        r
+    }
+}
+
+/// The answer for a change that failed: an I/O error stops the store, and a retry can work
+/// once it is opened again (503); damage is a 500; anything else is `status`.
+fn failed(e: Error, status: u16) -> Answer {
+    let code = match e {
+        Error::Io(_) => 503,
+        Error::Corrupt(_) => 500,
+        _ => status,
+    };
+    err(code, &e.to_string())
 }
 
 /// A snapshot to read from; 503 while the store cannot show its latest writes (it stopped
@@ -530,12 +628,12 @@ fn route(req: &HttpReq, sh: &Shared) -> Result<Answer, Answer> {
         ("POST", ["v1", "p", p, "vacuum"]) => vacuum(&*sh.store(p, false)?),
         ("POST", ["v1", "p", p, "rules"]) => {
             let def = String::from_utf8_lossy(&req.body).into_owned();
-            sh.store(p, false)?.exec(move |db| db.define_rule(&def)).map_err(|e| err(500, &e.to_string()))?.map_err(|e| err(400, &e.to_string()))?;
+            sh.store(p, false)?.exec(move |db| db.define_rule(&def)).map_err(|e| err(500, &e.to_string()))?.map_err(|e| failed(e, 400))?;
             Ok(ok_json(r#"{"ok":true}"#.into()))
         }
         ("DELETE", ["v1", "p", p, "rules", name]) => {
             let name = name.to_string();
-            sh.store(p, false)?.exec(move |db| db.drop_rule(&name)).map_err(|e| err(500, &e.to_string()))?.map_err(|e| err(400, &e.to_string()))?;
+            sh.store(p, false)?.exec(move |db| db.drop_rule(&name)).map_err(|e| err(500, &e.to_string()))?.map_err(|e| failed(e, 400))?;
             Ok(ok_json(r#"{"ok":true}"#.into()))
         }
         ("GET", ["v1", "p", p, "stats"]) => stats(&*sh.store(p, false)?),
@@ -664,7 +762,7 @@ fn embed(out: &mut String, name: &str, b: Option<&[u8]>) {
 fn request_json(db: &Db, ri: crate::db::ReqId, body: bool, response: bool) -> Result<String, Error> {
     let r = db.request(ri)?;
     let (s, _) = crate::db::req_parts(ri);
-    let (session, agent) = db.session_key(s);
+    let (session, agent) = db.try_session_key(s)?;
     let mut o = format!(r#"{{"id":{},"session":{},"agent":{},"time":{},"ref":"{ri:x}","#, q(&r.id), q(&session), q(&agent), q(&r.time));
     embed(&mut o, "meta", (!r.meta.is_empty()).then_some(&r.meta[..]));
     if body {
@@ -797,12 +895,12 @@ fn drop_sessions(store: &Store, req: &HttpReq) -> Result<Answer, Answer> {
     } else {
         return Err(err(400, "send {\"sessions\": [...]} or {\"before\": time}"));
     };
-    let rep = rep.map_err(|e| err(500, &e.to_string()))?.map_err(|e| err(500, &e.to_string()))?;
+    let rep = rep.map_err(|e| err(500, &e.to_string()))?.map_err(|e| failed(e, 500))?;
     Ok(ok_json(format!(r#"{{"sessions":{},"requests":{},"dead_bytes":{}}}"#, rep.sessions, rep.requests, rep.dead_bytes)))
 }
 
 fn vacuum(store: &Store) -> Result<Answer, Answer> {
-    let r = store.exec(|db| db.vacuum()).map_err(|e| err(500, &e.to_string()))?.map_err(|e| err(500, &e.to_string()))?;
+    let r = store.exec(|db| db.vacuum()).map_err(|e| err(500, &e.to_string()))?.map_err(|e| failed(e, 500))?;
     Ok(ok_json(format!(
         r#"{{"segment_bytes_before":{},"segment_bytes_after":{},"blob_bytes_before":{},"blob_bytes_after":{},"pieces_removed":{},"opaques_removed":{},"ms":{}}}"#,
         r.segment_bytes_before, r.segment_bytes_after, r.blob_bytes_before, r.blob_bytes_after, r.pieces_removed, r.opaques_removed, r.ms
@@ -837,6 +935,11 @@ fn delete_project(sh: &Shared, p: &str) -> Result<Answer, Answer> {
     }
     let open = {
         let mut g = sh.stores.lock().unwrap();
+        // the old store of a project being opened again may still be held: its snapshots
+        // would delete files of a new project of the same name
+        if sh.reopening.lock().unwrap().contains(p) {
+            return Err(err(409, "the project is being opened again after an error"));
+        }
         if !sh.deleting.lock().unwrap().insert(p.to_string()) {
             return Err(err(409, "the project is being deleted"));
         }
@@ -875,6 +978,8 @@ fn remove_project(sh: &Shared, p: &str, open: Option<Arc<Store>>) -> Result<Answ
     crate::fsio::sync_dir(&sh.cfg.root, sh.cfg.store.sync).map_err(fail)?;
     crate::fsio::mark(|| format!("PDEL- {p}"));
     crate::block::forget_dir(&dir);
+    // a new project of the name owes nothing to the old one's failed opens
+    sh.retry.lock().unwrap().remove(p);
     std::thread::spawn(move || {
         let _ = crate::fsio::remove_dir_all(&grave);
     });

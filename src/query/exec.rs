@@ -737,7 +737,7 @@ fn apply_stage(db: &Db, mut t: Table, stage: &Stage, now: i64) -> Result<Table, 
             Table { kind: Kind::Plain, cols: v.iter().map(|(n, _)| n.clone()).collect(), rows }
         }
         Stage::Summarize { aggs, by } if fast_summarize_fits(&t, aggs, by) => fast_summarize(db, &t, aggs, by, now)?,
-        Stage::Summarize { aggs, by } if super::messages::fast_fits(&t, aggs, by) => super::messages::fast_summarize(db, &t, aggs, by),
+        Stage::Summarize { aggs, by } if super::messages::fast_fits(&t, aggs, by) => super::messages::fast_summarize(db, &t, aggs, by)?,
         Stage::Summarize { aggs, by } => {
             struct Acc {
                 key: Vec<Value>,
@@ -1064,7 +1064,7 @@ fn fast_summarize(db: &Db, t: &Table, aggs: &[(String, AggFn, Option<Expr>)], by
             cur = Some(db.try_steps(s).map_err(|e| QError::new(e.to_string()))?);
             sess_vals.clear();
             if parts.iter().chain(dkey.iter().flatten()).any(|p| matches!(p, KeyPart::Sid | KeyPart::Agent)) {
-                let (sid, agent) = db.session_key(s);
+                let (sid, agent) = db.try_session_key(s).map_err(|e| QError::new(e.to_string()))?;
                 let n = sid_ids.len() as u64;
                 sid_cur = *sid_ids.entry(sid.clone()).or_insert_with(|| {
                     sid_names.push(sid);

@@ -647,7 +647,7 @@ impl Sp {
                     1 => true,
                     2 => false,
                     _ => {
-                        let k = db.session_key(s);
+                        let k = db.try_session_key(s).map_err(|e| QError::new(e.to_string()))?;
                         let v = if *col == StepCol::Session { k.0 } else { k.1 };
                         let pass = eval(expr, &OneCol { col, v: Value::Str(v.as_str().into()), now })?.truthy();
                         MEMO.with(|m| m.borrow_mut().table(*uid, 1)[0] = if pass { 2 } else { 1 });
