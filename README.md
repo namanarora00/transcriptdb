@@ -18,6 +18,12 @@ tree of messages, keeps every message once, and indexes tool calls and text for 
 ## Quick start
 
 ```bash
+docker run -d -p 8378:8378 -e TDB_TOKEN="$TDB_TOKEN" -v tdb-data:/data ghcr.io/namanarora00/transcriptdb
+```
+
+Or from source:
+
+```bash
 cargo build --release
 ./target/release/tdb server --root /var/lib/tdb --token "$TDB_TOKEN"   # 127.0.0.1:8378
 ```

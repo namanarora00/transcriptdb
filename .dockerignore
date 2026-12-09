@@ -1,0 +1,9 @@
+target
+data
+.git
+.github
+clients
+scripts
+tests
+*.tdb
+*.log

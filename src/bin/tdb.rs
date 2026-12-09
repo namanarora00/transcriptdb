@@ -1141,6 +1141,34 @@ fn server(a: &Args) {
     }
 }
 
+/// `tdb health [--url http://127.0.0.1:8378/health]`: exit 0 if the server answers 200
+/// (for container health checks; the image has no curl).
+fn health(a: &Args) {
+    let url = a.get("url").unwrap_or("http://127.0.0.1:8378/health");
+    let rest = url.strip_prefix("http://").unwrap_or(url);
+    let (host, path) = rest.split_once('/').map_or((rest, "/".to_string()), |(h, p)| (h, format!("/{p}")));
+    let ok = (|| -> std::io::Result<bool> {
+        let addr = std::net::ToSocketAddrs::to_socket_addrs(host)?.next().ok_or_else(|| std::io::Error::other("no address"))?;
+        let mut s = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(2))?;
+        s.set_read_timeout(Some(Duration::from_secs(2)))?;
+        s.write_all(format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n").as_bytes())?;
+        let mut line = String::new();
+        BufReader::new(s).read_line(&mut line)?;
+        Ok(line.split(' ').nth(1) == Some("200"))
+    })();
+    match ok {
+        Ok(true) => {}
+        Ok(false) => {
+            eprintln!("unhealthy: {url}");
+            std::process::exit(1);
+        }
+        Err(e) => {
+            eprintln!("unhealthy: {url}: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
 /// `tdb load --store DIR [--via store|http] [--clients 1,2,4,8,16] [--readers 2]
 /// [--max-mb 600] [--batch 1] [--sync full]`: real logs replayed by many clients at once.
 /// Each client owns a share of the sessions and puts their requests in order (`--batch`
@@ -2567,6 +2595,7 @@ fn main() {
         "check-steps" => check_steps(&a),
         "serve" => serve(&a),
         "server" => server(&a),
+        "health" => health(&a),
         "load" => load(&a),
         "query" => query(&a),
         "check-queries" => check_queries(&a),
